@@ -4039,3 +4039,2406 @@ Put the protocol flag first (`http && ...`), which the docs say is faster. `elap
 Sources: [KFL2 reference](https://docs.kubeshark.com/en/v2/kfl2), [Capture Filters](https://docs.kubeshark.com/en/pod_targeting), [Quick Start](https://docs.kubeshark.com/en/quick_start)
 
 
+The project is a learning lab for Kubernetes networking (CNI) on a single Ubuntu VM. The tools fall into groups below. Versions in the first three groups come from your `kubectl describe node` output.
+
+## What is actually running on your cluster
+
+| Layer | Tool | Version / detail |
+|---|---|---|
+| Host | Ubuntu on VMware | 26.04.1 LTS, kernel 7.0.0-43, 8 CPUs, ~15 GB RAM |
+| Container runtime | containerd | 2.4.2 (installed with Docker) |
+| Kubernetes | kubeadm, kubelet, kubectl | v1.34.12 |
+| Control plane | kube-apiserver, etcd, kube-scheduler, kube-controller-manager | static pods |
+| CNI plugin | Flannel (VXLAN) | pod CIDR `10.244.0.0/16` |
+| Service networking | kube-proxy | iptables-based |
+| DNS | CoreDNS | 2 replicas |
+| Test workload | nginx | `web` deployment, 2 replicas |
+
+## Tools used in the setup guide
+
+- **Docker** (`docker-ce`, buildx and compose plugins) for building and running containers.
+- **crictl** (`cri-tools`) for inspecting containers and pods through containerd.
+- **kubeadm** to initialize the cluster and join nodes.
+- **swapoff, `modprobe`, `sysctl`** to prepare the kernel: the `overlay` and `br_netfilter` modules, and IP forwarding.
+- **`ip`, `bridge`, `iptables`, `nsenter`** for inspecting what the CNI builds on the host.
+- **busybox** (`kubectl run test`) for testing pod-to-pod connectivity.
+
+## Alternatives the guide compares
+
+- **Calico**, for network policies and BGP.
+- **Cilium**, which is eBPF-based and can replace kube-proxy. It comes with the **Cilium CLI** and **Hubble** for flow visibility.
+- **kind** (Kubernetes in Docker), as a lighter way to experiment.
+- **cnitool**, for calling a CNI plugin by hand.
+
+## Extra material later in the file
+
+The file also covers more advanced topics beyond the base setup:
+
+- **eBPF and XDP tooling:** `bpftool`, clang/llvm, libbpf, xdp-tools, bpftrace, perf, ftrace.
+- **Packet analysis:** tcpdump, Wireshark, Kubeshark, pwru, Inspektor Gadget.
+- **A two-service demo:** a Rust gRPC server (tonic) and a Go REST gateway, with protobuf and Helm.
+- **Observability:** OpenTelemetry and Jaeger.
+
+Frameworks in the web-development sense don't appear in the base setup. The only application code is the Rust and Go demo from the later sections.
+
+I read the full file. It is not a single setup guide: the first ~7 sections are a clean guide, and everything after is a pasted chat transcript.
+
+## What the file contains
+
+1. **Sections 1 to 7 and "Lighter alternative":** the setup guide. It installs Docker and containerd, kubeadm v1.34, a Flannel/Calico/Cilium choice, and CNI exploration steps.
+2. **The rest:** assistant replies pasted one after another, with no separators and no sign of your questions. Topics in order: troubleshooting the 6443 connection-refused error, disabling swap, an audit script, Cilium and XDP phases, a Python then Rust/Go gRPC lab, CNI/veth diagrams, packet tracing, Cilium source edits, kernel patching, a learning roadmap, and a protocol map.
+3. **The ending is cut off** mid-sentence at "How a runtime gives a pod its n". This may be a size limit on how much I could read, or the file itself may stop there.
+
+## Technical check of the guide
+
+The core guide is sound:
+- containerd with `SystemdCgroup = true`, swap off, `overlay` and `br_netfilter`, and the sysctl values are all correct.
+- Pod CIDR `10.244.0.0/16` matches Flannel's default.
+- The tip that the node stays `NotReady` until a CNI exists is correct.
+- Your `kubectl describe node` output matches the guide: Ready, Flannel up, taint removed.
+
+## Problems I found
+
+- **Chat artifacts remain.** Lines like "Want me to go deeper?", "I've written k8s-check.sh" and "Download it to your VM" are left in. They refer to files that aren't in the repo (`k8s-check.sh`, `grpc-cni-lab.tar.gz`, `grpc-cni-lab-rust-go.tar.gz`, `kernel-net-lab.tar.gz`), so readers can't follow them.
+- **Inconsistent commands.** Section 7's `kubectl run test --rm -it ...` lacks `--restart=Never`, which the later version includes.
+- **Unverified claims.** The Cilium "1.19.x, patch published Aug 18, 2026" statement and the "vmxnet3 native XDP" behavior are stated from memory or hedged. Check them against Cilium's release page before relying on them.
+- **Header is outdated.** It says Ubuntu 22.04 or 24.04, but your node runs Ubuntu 26.04 with kernel 7.0.
+- **Unpinned install.** The Flannel manifest uses the `latest` URL. For a reproducible lab, pin a version.
+- **Risky steps lack warnings in places.** The `iptables -F` block in the Cilium reset step would break rules you may still need, and the kernel-patching section needs a stronger "snapshot first" note at the top.
+- **Mixed content.** Troubleshooting, a roadmap and a protocol glossary sit in the same file as setup instructions.
+
+## What I'd suggest
+
+Split it into separate files, for example `setup.md`, `troubleshooting.md`, `cilium-xdp.md`, `grpc-lab.md`, `tracing.md` and `learning-roadmap.md`, and drop the chat phrasing. The setup guide itself is usable as is.
+
+I wasn't sure what you wanted me to check. If you meant something specific (a technical review of one section, a cleaned-up version, a summary, or a fix for an error you're hitting), tell me and I'll focus on that.
+
+These are all pieces of one stack for running applications in containers. Each handles one job, from the bottom up.
+
+## The stack, bottom to top
+
+| Layer | Tool | What it is |
+|---|---|---|
+| **Operating system** | Linux (Ubuntu) | Provides the features containers rely on: namespaces (isolation) and cgroups (resource limits). |
+| **Container runtime (low level)** | runc | Actually starts a container process using those Linux features. |
+| **Container runtime (high level)** | containerd | Manages images and container lifecycles, and calls runc. Kubernetes talks to this. |
+| **Container tool** | Docker | A friendly toolkit for building and running containers. It uses containerd underneath. |
+| **Orchestrator** | Kubernetes | Runs containers across one or many machines, restarts them when they fail, and handles scaling and networking. |
+| **Cluster installer** | kubeadm | Sets up a Kubernetes cluster for you. |
+| **Node agent** | kubelet | Runs on every machine and makes sure the containers Kubernetes assigned to it are running. |
+| **Command-line client** | kubectl | The tool you type to control the cluster. |
+| **Networking** | CNI plugins (Flannel, Calico, Cilium) | Give each pod an IP address and connect pods to each other. |
+| **Service routing** | kube-proxy | Sends traffic for a Service name to the right pod. |
+| **DNS** | CoreDNS | Turns names like `data-service` into IP addresses inside the cluster. |
+| **Storage** | etcd | Database where Kubernetes keeps all of its state. |
+
+## How they fit together
+
+```
+you (kubectl) -> Kubernetes API -> scheduler picks a machine
+   -> kubelet on that machine -> containerd -> runc -> your container
+                                      |
+                              CNI plugin gives it a network
+```
+
+## Simple analogy
+
+Think of a restaurant:
+- **Linux** is the building and kitchen.
+- **runc and containerd** are the cooks who prepare each dish (container).
+- **Docker** is the recipe book you use to design the dishes.
+- **Kubernetes** is the manager who decides which cook makes what, replaces a cook who walks out, and adds more when it's busy.
+- **CNI** is the system of waiters and doors that lets the kitchen stations talk to each other.
+
+## Where each one shows up in your cluster
+
+On your machine, `kubectl get pods -A` showed these running: etcd, kube-apiserver, kube-scheduler, kube-controller-manager (the Kubernetes brain), kube-proxy, Flannel (the CNI), CoreDNS, and your nginx pods. Underneath, containerd 2.4.2 is running them.
+
+Which of these would you like me to explain in more detail? For beginners, a good first one is Kubernetes itself (pods, deployments, services).
+
+You should replace Flannel with Cilium. Don't run both.
+
+## Why not both
+
+- A pod gets one network interface and one IP from one CNI plugin. Flannel and Cilium would both try to assign IPs, create the pod's veth, and set up routes and tunnels, so they conflict.
+- containerd reads `/etc/cni/net.d/` and uses the first config file it finds (alphabetically). Two CNI configs there means it picks one, not both.
+- Cilium does support "chaining" on top of another CNI, but only for specific setups (AWS VPC CNI, Azure, GKE). It is not meant for Flannel, and you would lose Cilium's main benefits.
+
+Cilium also has its own VXLAN tunnel, so it doesn't need Flannel for anything.
+
+## Your two options
+
+| | A: Reset the cluster | B: Swap in place |
+|---|---|---|
+| Effort | Re-run `kubeadm init` | No re-init |
+| Result | Cleanest. You can also remove kube-proxy and let Cilium's eBPF do its job. | Works, but leftover Flannel state can cause odd problems. kube-proxy stays. |
+| Best for | Learning Cilium properly | Keeping your current cluster and pods |
+
+For a single-node lab, I'd pick A. It is what the Cilium section in your guide describes (Phases 1 and 2).
+
+## Option B: swap in place
+
+Take a VMware snapshot first. Pods will lose networking during this.
+
+```bash
+# 1. Remove Flannel
+kubectl delete -f https://github.com/flannel-io/flannel/releases/latest/download/kube-flannel.yml
+
+# 2. Remove its leftovers on the node
+sudo rm -f /etc/cni/net.d/10-flannel.conflist
+sudo ip link del flannel.1 2>/dev/null
+sudo ip link del cni0 2>/dev/null
+sudo systemctl restart containerd
+sudo systemctl restart kubelet
+
+# 3. Install Cilium (keep your existing pod CIDR)
+cilium install --set ipam.mode=kubernetes
+
+cilium status --wait
+
+# 4. Restart existing pods so they get Cilium networking
+kubectl delete pods --all -A
+```
+
+Then verify:
+```bash
+kubectl get nodes
+kubectl get pods -A -o wide
+ls /etc/cni/net.d/              # should show only Cilium's config
+ip -br link | grep -E "cilium|lxc|flannel|cni0"   # cilium_* and lxc*, no flannel.1 or cni0
+cilium connectivity test
+```
+
+A reboot after step 2 is the safest way to clear leftover iptables rules and interfaces, so consider it if anything looks off.
+
+## Option A: reset (cleaner)
+
+This is in your guide as Phase 1 (reset, flush iptables, `kubeadm init --skip-phases=addon/kube-proxy`) and Phase 2 (install Cilium with `kubeProxyReplacement=true`). It deletes everything in the cluster, including the nginx test pods.
+
+The pod CIDR you used for Flannel (`10.244.0.0/16`) works fine for Cilium with `ipam.mode=kubernetes`, so you don't need to change it either way.
+
+I can write out Option A as one complete command sequence for your VM (`192.168.17.135`) if you'd like.
+
+You are using **containerd**.
+
+Your `kubectl describe node` output shows it:
+
+```
+Container Runtime Version:  containerd://2.4.2
+```
+
+CRI-O would appear as `cri-o://...` there. Your setup guide also installs Docker (`docker-ce`, `containerd.io`) and configures `/etc/containerd/config.toml`, which is the containerd path.
+
+To confirm on the node:
+```bash
+sudo systemctl status containerd
+ls /run/containerd/containerd.sock     # the socket kubelet uses
+which crio                              # prints nothing if CRI-O isn't installed
+```
+
+Docker is also installed on your VM, but Kubernetes doesn't use it to run pods. Docker is only there for building and running containers by hand. Pods run through containerd directly.
+
+CoreDNS runs as 2 pods in the `kube-system` namespace (yours were `coredns-66bc5c9577-8jm5w` and `coredns-66bc5c9577-xd6lf`).
+
+## 1. Is it running?
+
+```bash
+kubectl -n kube-system get pods -l k8s-app=kube-dns -o wide
+kubectl -n kube-system get deployment coredns
+kubectl -n kube-system get svc kube-dns
+```
+
+You want both pods `Running` and `1/1` ready. The `kube-dns` Service (the name CoreDNS uses) shows the cluster DNS IP, usually `10.96.0.10`. The `ENDPOINTS` should list the two pod IPs:
+
+```bash
+kubectl -n kube-system get endpoints kube-dns
+```
+
+## 2. Check the logs
+
+```bash
+kubectl -n kube-system logs -l k8s-app=kube-dns
+```
+
+Look for errors such as `plugin/errors` lines, "i/o timeout" or "SERVFAIL". With Flannel or Cilium working, the logs are normally quiet, apart from startup lines like `CoreDNS-1.x.x`.
+
+## 3. Test that DNS actually resolves
+
+Run a temporary pod and do lookups:
+
+```bash
+kubectl run dnstest --rm -it --image=busybox:1.36 --restart=Never -- nslookup kubernetes.default
+```
+
+A good result shows the server `10.96.0.10` and an answer for `kubernetes.default.svc.cluster.local`.
+
+More tests:
+```bash
+# A service you created (use your namespace)
+kubectl run dnstest --rm -it --image=busybox:1.36 --restart=Never -- nslookup web.default.svc.cluster.local
+
+# External names (checks forwarding to upstream DNS)
+kubectl run dnstest --rm -it --image=busybox:1.36 --restart=Never -- nslookup google.com
+```
+
+For a richer tool, use `nicolaka/netshoot` instead of busybox and run `dig`.
+
+## 4. Look at what the pods use for DNS
+
+```bash
+kubectl run dnstest --rm -it --image=busybox:1.36 --restart=Never -- cat /etc/resolv.conf
+```
+
+You should see `nameserver 10.96.0.10` and `search default.svc.cluster.local svc.cluster.local cluster.local`.
+
+## 5. Check the CoreDNS config
+
+```bash
+kubectl -n kube-system get configmap coredns -o yaml
+```
+
+The `Corefile` shows the plugins. The important lines are `kubernetes cluster.local ...` (handles in-cluster names) and `forward . /etc/resolv.conf` (sends everything else to your VM's upstream DNS).
+
+## 6. Common problems
+
+| Symptom | Likely cause |
+|---|---|
+| CoreDNS pods `Pending` | No CNI installed yet. This is normal right after `kubeadm init`. |
+| In-cluster names work, `google.com` fails | The VM's own `/etc/resolv.conf` (the forward target) is broken. Test with `resolvectl status` on the node. |
+| `nslookup` times out | Pod networking is broken (CNI problem), or `10.96.0.10` isn't reachable. |
+| CoreDNS in `CrashLoopBackOff` with a loop message | Ubuntu's `127.0.0.53` systemd-resolved address was passed upstream. Check `kubectl -n kube-system logs -l k8s-app=kube-dns`. |
+
+If you switch to Cilium, restart CoreDNS afterwards so the pods get Cilium networking:
+```bash
+kubectl -n kube-system rollout restart deployment coredns
+```
+
+I'm assuming "the tool" means CoreDNS, since that was your last question. If you meant something else, tell me.
+
+CoreDNS is a cluster add-on. It is not part of the control plane and not part of the CNI. It runs as ordinary pods that all other pods depend on for names.
+
+```
+ NODE iamcloud-vmware-virtual-platform  (192.168.17.135)
+
+ +-- Control plane ----------------------------------------------+
+ |  kube-apiserver   etcd   scheduler   controller-manager        |
+ +----------------------^----------------------------------------+
+                        | CoreDNS watches Services/Endpoints here
+ +-- kube-system -------+----------------------------------------+
+ |  [coredns pod] 10.244.0.2     [coredns pod] 10.244.0.3         |
+ |        ^                              ^                        |
+ |        +------ Service "kube-dns" ----+   ClusterIP 10.96.0.10 |
+ +----------------------^----------------------------------------+
+                        | UDP/TCP 53 over the pod network (Flannel/Cilium)
+ +-- your pods ---------+----------------------------------------+
+ |  web pods, api-service, data-service ...                       |
+ |  /etc/resolv.conf:  nameserver 10.96.0.10                      |
+ +----------------------------------------------------------------+
+                        |
+ names outside the cluster (google.com)
+                        v
+ node's /etc/resolv.conf --> VM's upstream DNS (VMware / your router)
+```
+
+## How it fits with the other pieces
+
+- **kubeadm** installs CoreDNS as a Deployment (2 replicas) during `kubeadm init`, along with kube-proxy.
+- **kubelet** writes `nameserver 10.96.0.10` into every pod's `/etc/resolv.conf`, taken from its `clusterDNS` setting.
+- **kube-proxy** (or Cilium's eBPF) translates the Service address `10.96.0.10` to one of the two CoreDNS pod IPs.
+- **The CNI** (Flannel now, Cilium later) carries the DNS packets between your pod and the CoreDNS pod. This is why CoreDNS stays `Pending` until a CNI exists.
+- **The API server** is where CoreDNS gets its answers for `*.svc.cluster.local` names. It watches Services and Endpoints, so it needs no database of its own.
+
+## A lookup, step by step
+
+1. Your Go service dials `data-service.demo.svc.cluster.local`.
+2. The pod asks `10.96.0.10`, port 53.
+3. The packet goes over the CNI to a CoreDNS pod.
+4. CoreDNS answers with the Service's ClusterIP if the name is in the cluster. Otherwise it forwards to the upstream DNS the node uses.
+
+## Where to see it
+
+```bash
+kubectl -n kube-system get pods -l k8s-app=kube-dns -o wide     # node and pod IPs
+kubectl -n kube-system get svc kube-dns                          # 10.96.0.10
+kubectl -n kube-system get cm coredns -o yaml                    # Corefile
+```
+
+When you move to Cilium, CoreDNS is one of the first pods that needs a working CNI. Restart it afterwards with `kubectl -n kube-system rollout restart deployment coredns`.
+
+A real cloud cluster is the same pieces as your lab, but spread across several machines and zones so no single failure takes it down. I'm assuming you mean a production-style cluster. Here is how it looks:
+
+```
+                          Internet
+                             |
+                  [Cloud load balancer / Gateway]        <- public entry, TLS
+                             |
+ +---------------------------+----------------------------------------------+
+ | VPC  (private network, e.g. 10.0.0.0/16)                                 |
+ |                                                                          |
+ |   [Internal LB :6443] ---> kube-apiserver on all 3 control-plane nodes   |
+ |                                                                          |
+ |  ZONE 1                    ZONE 2                    ZONE 3              |
+ |  +----------------+        +----------------+        +----------------+  |
+ |  | control-plane 1|        | control-plane 2|        | control-plane 3|  |
+ |  | apiserver,etcd |        | apiserver,etcd |        | apiserver,etcd |  |
+ |  | scheduler, ccm |        | scheduler, ccm |        | scheduler, ccm |  |
+ |  +----------------+        +----------------+        +----------------+  |
+ |                                                                          |
+ |  +----------------+        +----------------+        +----------------+  |
+ |  | worker 1       |        | worker 2       |        | worker 3 ...   |  |
+ |  | kubelet        |        | kubelet        |        | kubelet        |  |
+ |  | containerd     |        | containerd     |        | containerd     |  |
+ |  | CNI (Cilium)   |<=====> | CNI (Cilium)   |<=====> | CNI (Cilium)   |  |
+ |  | app pods       |        | CoreDNS, app   |        | app pods       |  |
+ |  +----------------+        +----------------+        +----------------+  |
+ |                                                                          |
+ |  [NAT gateway] outbound   [Managed DB / object storage] via private link |
+ +--------------------------------------------------------------------------+
+```
+
+## How it differs from your lab
+
+| Area | Your lab | Real cluster |
+|---|---|---|
+| **Control plane** | 1 node, also runs workloads | 3 nodes (odd number for etcd quorum), tainted so only system pods run there. On EKS, GKE or AKS the cloud runs it for you and you never see those nodes. |
+| **API access** | Node IP `192.168.17.135` | A load balancer in front of the API servers, with a stable DNS name |
+| **Workers** | None (control plane doubles as one) | 3 or more, in different availability zones, in node pools |
+| **etcd** | One copy, one disk | 3 members, regular snapshots, encrypted disks |
+| **CNI** | Flannel | Cilium, or the cloud's own (AWS VPC CNI, Azure CNI), with NetworkPolicy enforced |
+| **CoreDNS** | 2 pods on one node | 2 or more spread across nodes and zones, often with NodeLocal DNSCache |
+| **Ingress** | NodePort | Cloud load balancer plus an Ingress or Gateway API controller, with TLS certificates (cert-manager) |
+| **Storage** | `emptyDir` | A CSI driver giving cloud disks and file shares, with backups |
+| **Images** | Loaded by hand | A private registry, with image scanning and signing |
+| **IP addresses** | DHCP, which broke your cluster risk | Static or reserved, planned in advance (VPC, subnet and pod CIDRs that don't overlap) |
+
+## What a real cluster adds on top
+
+- **Security:** RBAC with least privilege, Pod Security Standards, NetworkPolicy (default deny), secrets from a vault or KMS-encrypted, workload identity instead of stored keys, private API endpoint, audit logs.
+- **Scaling and resilience:** HPA for pods, Cluster Autoscaler or Karpenter for nodes, PodDisruptionBudgets, resource requests and limits, readiness and liveness probes, pod anti-affinity or topology spread across zones.
+- **Observability:** Prometheus and Grafana for metrics, a log pipeline (Loki or the cloud's service), OpenTelemetry tracing, Hubble if you use Cilium, alerts.
+- **Operations:** infrastructure as code (Terraform), GitOps (Argo CD or Flux), backups (etcd snapshots, Velero), and planned upgrades one minor version at a time, node by node.
+- **Cost and access control:** budget alerts, separate dev, staging and prod clusters or namespaces, and short-lived credentials for people.
+
+## What this means for your learning
+
+- Your lab already teaches the hard part (CNI, DNS, pod networking). Those work the same in the cloud.
+- The step up is **multiple nodes**. A second VM as a worker is the most valuable next change, since VXLAN and cross-node traffic only appear then.
+- To try a real cluster cheaply, use managed Kubernetes (EKS, GKE or AKS) and destroy it after each session. Set a budget alert first.
+- To practice the HA control plane yourself, run 3 control-plane VMs plus a load balancer (HAProxy or kube-vip) with `kubeadm init --control-plane-endpoint`.
+
+I can write out a 3-control-plane plus 2-worker kubeadm setup for VMware, or a Terraform sketch for a small managed cluster, if you'd like either.
+
+Yes, you can build all of it on your current single VM now. The control plane schedules pods wherever it finds room, and your control-plane taint is already removed, so all pods will land on that one node. Later you move them to the workers by adding a label selector, without changing the app code.
+
+## Target layout (later)
+
+```
+ CONTROL PLANE VM            WORKER 1 (data plane A)       WORKER 2 (data plane B)
+ apiserver, etcd,            Go REST API pod               Rust service pod
+ scheduler, CoreDNS          Service: go-api               Service: rust-svc
+ (tainted: no app pods)      NodePort / Ingress            + Database (Postgres pod)
+```
+
+Flow: `client -> go-api (REST) -> rust-svc (gRPC or HTTP) -> Postgres`. The control plane doesn't carry this traffic. It only decides where pods run and stores their desired state, as you guessed.
+
+## What changes between now and later
+
+| | Now (1 VM) | Later (3 VMs) |
+|---|---|---|
+| Where pods run | All on the one node | Go on worker 1, Rust and DB on worker 2 |
+| Go to Rust traffic path | pod, veth, `cni0` bridge, pod. Stays inside the node. | pod, veth, bridge, `flannel.1` VXLAN (or `cilium_vxlan`), `ens33`, VMware network, worker 2. This is the cross-node path. |
+| What you learn | Deployments, Services, DNS, DB connection | VXLAN, tcpdump on UDP 8472, cross-node routing |
+
+So the same YAML works in both setups. Only a placement rule differs.
+
+## 1. Placement with labels (works now and later)
+
+Label nodes by role. Now, you can label the one node with both roles:
+
+```bash
+kubectl label node iamcloud-vmware-virtual-platform lab-role=worker-a lab-role=worker-b --overwrite
+```
+A node can't hold two values for one key, so use separate keys instead:
+
+```bash
+kubectl label node iamcloud-vmware-virtual-platform role-a=true role-b=true
+```
+
+In the Deployments, select by those labels:
+
+```yaml
+# go-api Deployment, pod spec
+nodeSelector:
+  role-a: "true"
+```
+```yaml
+# rust-svc and postgres, pod spec
+nodeSelector:
+  role-b: "true"
+```
+
+When the workers join:
+
+```bash
+kubectl label node <worker1> role-a=true
+kubectl label node <worker2> role-b=true
+kubectl label node iamcloud-vmware-virtual-platform role-a- role-b-     # remove labels from the control plane
+kubectl delete pods -n demo --all                                        # they reschedule onto the workers
+```
+
+Also put the control-plane taint back so app pods stay off it:
+
+```bash
+kubectl taint nodes iamcloud-vmware-virtual-platform node-role.kubernetes.io/control-plane=:NoSchedule
+```
+Your system pods (CoreDNS, etcd, Cilium) tolerate that taint where needed.
+
+## 2. The database
+
+The simplest lab option is Postgres as a pod:
+
+- A `StatefulSet` for Postgres, with a `PersistentVolumeClaim` so data survives pod restarts. On a bare kubeadm cluster there is **no storage provisioner by default**, so install one first. A common lab choice is Rancher's `local-path-provisioner`. Check its install steps on its GitHub page, since the manifest URL and version change.
+- A `Service` named `postgres` (ClusterIP), so the Rust service connects to `postgres.demo.svc.cluster.local:5432`.
+- Credentials in a `Secret`, read by both Postgres and the Rust service as environment variables.
+- Because a local-path volume lives on one node, pin Postgres to worker 2 (`role-b`) so it always restarts where its data is.
+
+Alternatively, run the database on a separate plain VM outside Kubernetes, which is closer to how many real systems use a managed database. The Rust pod would then connect to that VM's IP.
+
+## 3. How the Go and Rust services talk
+
+- **Go to Rust:** a `ClusterIP` Service `rust-svc` on port 50051 (gRPC) or 8080 (HTTP). Go dials `rust-svc.demo.svc.cluster.local`. CoreDNS resolves it, then the CNI carries the packets.
+- **Rust to Postgres:** the Rust service connects by DNS name `postgres`, with a Rust Postgres client library (for example `sqlx` or `tokio-postgres`).
+- **Outside to Go:** a `NodePort` Service on the Go pod now. Later, an Ingress or a cloud load balancer.
+
+## 4. Order to build it
+
+1. Create the namespace `demo` and the Postgres `Secret`.
+2. Install a storage provisioner, then deploy Postgres (StatefulSet, PVC, Service).
+3. Write the Rust service with a `/healthz` endpoint and a DB connection, build its image, and deploy with a Service.
+4. Write the Go REST API that calls the Rust service, deploy it with a NodePort Service.
+5. Test with `curl http://192.168.17.135:<nodeport>/...` and check `kubectl get pods -o wide`.
+6. Later: add the workers, move the labels, re-add the taint, and watch the traffic cross VXLAN.
+
+Since there is no container registry, build images with Docker and load them into containerd on every node, as in the earlier lab (`docker save`, then `ctr -n k8s.io images import`). Set `imagePullPolicy: Never` or `IfNotPresent` so Kubernetes doesn't try to pull them.
+
+## One thing to decide
+
+Do you want the Rust service to expose gRPC or plain REST to the Go service? gRPC is a better learning exercise and matches the earlier lab, while REST is simpler to debug with `curl`. Tell me which, and I can write the Dockerfiles, manifests and starter code for the Go service, the Rust service and Postgres.
+
+No. In a real cluster the client never goes through the control plane. Your original thought was closer to correct than that flow suggests: the control plane manages the cluster, and the data plane carries the traffic.
+
+## The real-world flow
+
+```
+ Client (browser, mobile app, curl)
+    |  HTTPS  api.example.com
+    v
+ DNS  ->  Cloud load balancer (public IP, TLS)
+    |
+    v
+ Ingress / Gateway controller   (a pod on a worker node: routing, TLS, auth, rate limits)
+    |  HTTP
+    v
+ go-api  (REST)      <-- worker nodes, 2+ replicas, spread across zones
+    |  gRPC (internal)
+    v
+ rust-svc            <-- worker nodes, 2+ replicas
+    |  SQL over TLS
+    v
+ Database            <-- usually a managed service, outside the cluster
+
+ CONTROL PLANE (apiserver, etcd, scheduler): not in this path at all.
+ It only decides where pods run and watches them.
+```
+
+If the control plane went down, requests would keep working until something needed to change (a new pod, a scale-up, a deploy). That is why the two are kept separate.
+
+## Where the control plane does come in
+
+- `kubectl` and CI/CD deploys talk to the API server.
+- The scheduler places your pods, and the controllers restart failed ones.
+- Kubelet on each worker reports to it.
+- CoreDNS reads Services from it (but DNS queries themselves go to the CoreDNS pods on workers).
+
+## Best choices for each hop
+
+| Hop | Common choice | Why |
+|---|---|---|
+| Client to cluster | HTTPS through a cloud LB and Ingress or Gateway API | TLS termination, routing, one public entry point |
+| Go API to Rust service | **gRPC** | Typed contract (protobuf), faster, built-in deadlines and streaming. REST is also fine if you want simplicity. |
+| Rust service to database | SQL over TLS, with a connection pool | Pooling avoids opening a connection per request |
+| Database location | **Managed DB outside the cluster** (RDS, Cloud SQL) | Backups, failover and patching handled for you. Running Postgres in Kubernetes is possible but needs an operator and care. |
+
+A usual rule: REST or JSON for external clients, gRPC for service-to-service calls inside the cluster.
+
+## Two design points worth thinking about
+
+1. **Should the client talk to the Rust service?** Normally no. Only go-api is exposed, and the Rust service has a ClusterIP Service (internal only). You then lock it down with NetworkPolicy so only go-api can reach it, and only the Rust service can reach the database.
+2. **Who owns the database?** One service owning its data is the microservices ideal. If go-api needed the database too, a second service touching the same tables couples them.
+
+## For your lab
+
+Your lab can follow the same shape in miniature:
+- `curl` to NodePort on go-api stands in for the load balancer and Ingress.
+- Go to Rust via a ClusterIP Service using gRPC.
+- Postgres as a pod now, or a separate VM to mimic a managed database.
+- Later, add an Ingress controller (or Cilium's Gateway API) so you have a proper entry point.
+
+Want me to write the manifests and starter code for this flow (go-api with gRPC client, rust-svc with Postgres, and the Services plus NetworkPolicy)?
+
+Use **Cilium's built-in Gateway API**. Since you are already moving to Cilium, it gives you an ingress controller without installing another component.
+
+## Why this fits your setup
+
+- **ingress-nginx is retired.** Best-effort maintenance of the community ingress-nginx project ran only until March 2026, so don't start a new cluster on it. Many older tutorials still use it.
+- **Gateway API is the successor to Ingress.** Conformant options include Envoy Gateway, Cilium Gateway API, Traefik, kgateway and NGINX Gateway Fabric.
+- **Cilium covers more than one job.** Cilium can replace kube-proxy, MetalLB and ingress-nginx with its built-in features, so one component handles pod networking, Service routing, load-balancer IPs and the entry point.
+- **You get the visibility tools you already want.** Gateway traffic goes through Cilium's Envoy, so Hubble and `cilium monitor` can show it.
+
+## Your flow with it
+
+```
+ curl / client
+    |
+    v
+ LoadBalancer IP (Cilium LB-IPAM + L2 announcement, e.g. 192.168.17.200)
+    |
+    v
+ Cilium Gateway  (Envoy, managed by Cilium)   <- Gateway + HTTPRoute objects
+    |
+    v
+ go-api Service -> pods -> rust-svc (gRPC) -> Postgres
+```
+
+## What you need to set up
+
+1. **Install the Gateway API CRDs first.** They are not part of Kubernetes itself. Pin the CRD version to the one your Cilium release supports, and check the version table in Cilium's Gateway API docs.
+2. **Install Cilium with kube-proxy replacement and Gateway API enabled.** Cilium's Gateway API requires kube-proxy replacement, which matches the plan in your guide:
+```bash
+cilium install \
+  --set kubeProxyReplacement=true \
+  --set k8sServiceHost=192.168.17.135 --set k8sServicePort=6443 \
+  --set ipam.mode=kubernetes \
+  --set gatewayAPI.enabled=true
+```
+3. **Give the Gateway an address.** On bare metal there is no cloud load balancer, so use Cilium's LB-IPAM with L2 announcements. They need a `CiliumLoadBalancerIPPool` for a free range on `192.168.17.x` (outside your DHCP range) and a `CiliumL2AnnouncementPolicy`, and the Helm option `l2announcements.enabled=true`. Check the exact field names in the current docs, as these CRDs have changed between releases.
+4. **Create a Gateway and an HTTPRoute:**
+```yaml
+apiVersion: gateway.networking.k8s.io/v1
+kind: Gateway
+metadata: {name: lab-gateway, namespace: demo}
+spec:
+  gatewayClassName: cilium
+  listeners:
+  - name: http
+    port: 80
+    protocol: HTTP
+---
+apiVersion: gateway.networking.k8s.io/v1
+kind: HTTPRoute
+metadata: {name: go-api, namespace: demo}
+spec:
+  parentRefs: [{name: lab-gateway}]
+  rules:
+  - matches: [{path: {type: PathPrefix, value: /}}]
+    backendRefs: [{name: go-api, port: 8080}]
+```
+5. **Test:** `kubectl -n demo get gateway` should show an address, then `curl http://<that-address>/`.
+
+## Alternatives, and when to pick them
+
+| Option | Choose it if |
+|---|---|
+| **Cilium Gateway API** | You're using Cilium (recommended here) |
+| **Envoy Gateway** | You want to stay on Flannel for now, or want a standalone Gateway API controller. It is described as the highest-conformance implementation in 2026. |
+| **Traefik** | You want a simple all-in-one with a dashboard |
+| **NodePort only** | You just want to test the app quickly. It is what you use today. |
+
+You would also need **MetalLB** for a LoadBalancer IP if you use Envoy Gateway or Traefik, because Flannel has no equivalent. That is one more reason to switch to Cilium first.
+
+## Order of work
+
+1. Replace Flannel with Cilium (kube-proxy replacement on).
+2. Deploy go-api, rust-svc and Postgres with plain ClusterIP Services and test them with `kubectl port-forward`.
+3. Add the Gateway CRDs, enable Gateway API, add the IP pool and the Gateway.
+4. Add TLS later with cert-manager.
+
+Since versions and field names move quickly, treat my snippets as a guide and check them against Cilium's current Gateway API page when you get to that step. I can write the full install sequence for steps 1 to 3 for your VM if you'd like.
+
+Good, that makes things simpler. Cilium Gateway API is the right choice, and you can skip the Flannel and MetalLB parts of my last answer.
+
+Your `kubectl describe node` output from earlier showed Flannel annotations and `kube-flannel-ds` pods, so I'm assuming you have switched since then. To confirm Cilium is what is running, and to see which features it has enabled:
+
+```bash
+cilium status --wait
+kubectl -n kube-system get pods -l k8s-app=cilium -o wide
+kubectl -n kube-system get ds                                  # no kube-flannel DaemonSet, and ideally no kube-proxy
+ls /etc/cni/net.d/                                             # only Cilium's config file
+ip -br link | grep -E "cilium|lxc|flannel|cni0"                # cilium_* and lxc*, no flannel.1 or cni0
+kubectl -n kube-system exec ds/cilium -- cilium-dbg status | grep -iE "KubeProxyReplacement|Gateway|IPAM"
+```
+
+Two things decide what you need to change:
+
+- **`KubeProxyReplacement`** must be `True` (or `Strict` on older releases) for Gateway API to work. If kube-proxy is still running and replacement is off, you need to re-install with it enabled.
+- **Gateway API support** isn't on unless you enabled it. Check with:
+```bash
+kubectl get gatewayclass          # a "cilium" class should appear once it is enabled
+kubectl get crd | grep gateway    # the Gateway API CRDs must already exist
+```
+
+## If Gateway API isn't enabled yet
+
+1. Install the Gateway API CRDs, using the version your Cilium release supports. Check `cilium version` and the version table in Cilium's Gateway API docs.
+2. Turn it on and add L2 announcements for the LoadBalancer IP:
+```bash
+cilium upgrade --reuse-values \
+  --set gatewayAPI.enabled=true \
+  --set l2announcements.enabled=true \
+  --set externalIPs.enabled=true
+kubectl -n kube-system rollout restart ds/cilium deploy/cilium-operator
+```
+3. Create the IP pool and announcement policy, then your Gateway and HTTPRoute (from my last answer). The pool needs a free range in `192.168.17.x`, outside your DHCP range.
+
+I haven't checked the current field names for the L2 and IP pool resources against your Cilium version, so confirm them in Cilium's docs when you get to that step.
+
+If you paste the output of the `cilium status` and `cilium-dbg status` commands above, I can tell you exactly which of these steps you still need.
+
+For your Rust service, use **PostgreSQL managed by the CloudNativePG operator**. It is the CNCF-hosted choice that fits a normal relational app.
+
+## Why CloudNativePG
+
+- **CNCF status:** CNCF announced on 10 Nov 2026 that the Technical Oversight Committee voted to accept CloudNativePG as an incubating project, up from the Sandbox level it entered in January 2025. It is two days old as an incubating project, so it isn't graduated yet.
+- **What it is:** An open source Kubernetes operator for Postgres. You declare a `Cluster` object, and it creates the pods, volumes, Services, backups and failover for you.
+- **Fits your stack:** plain Postgres means the Rust service can use `sqlx` or `tokio-postgres`, and nothing in the app is tied to Kubernetes.
+
+## Other CNCF databases and when to use them
+
+| Project | Type | Maturity | Use it when |
+|---|---|---|---|
+| **CloudNativePG** | PostgreSQL operator | Incubating | A normal app database (your case) |
+| **Vitess** | MySQL scaling layer | Graduated in November 2019 | You need MySQL at very large scale (sharding) |
+| **TiKV** | Distributed key-value store | Listed in CNCF's 2025 report as a project the TOC approved for a level move. Check its current level on cncf.io. | You need a distributed transactional key-value store, not SQL tables |
+| **Rook (Ceph)** | Storage, not a database | Graduated in October 2020 | You want shared block, file or object storage for the cluster |
+| **etcd** | Key-value store | Graduated | Only for Kubernetes' own state. Don't use it as an application database. |
+
+Vitess and TiKV solve scaling problems you won't have in a two-node lab, so Postgres with CloudNativePG is the sensible start.
+
+## How it fits your flow
+
+```
+go-api (REST) --gRPC--> rust-svc --SQL--> Service "pg-rw" --> Postgres primary pod
+                                          Service "pg-ro" --> replicas (optional)
+```
+
+CloudNativePG creates `<cluster>-rw` (the primary) and `<cluster>-ro` (replicas) Services. The Rust service connects to `<cluster>-rw` and reads its credentials from a Secret that the operator generates.
+
+## What you need first
+
+1. **A storage provisioner.** A bare kubeadm cluster has no default StorageClass, so database pods stay `Pending` without one. A common lab choice is Rancher's local-path-provisioner.
+2. **Install the operator**, using the manifest or Helm chart from the CloudNativePG docs. Check the current version there, since I can't verify the exact release.
+3. **Create a `Cluster`:**
+```yaml
+apiVersion: postgresql.cnpg.io/v1
+kind: Cluster
+metadata: {name: pg, namespace: demo}
+spec:
+  instances: 1          # use 2 or 3 once you have worker nodes
+  storage: {size: 2Gi}
+```
+4. **Put it on a worker later.** With local-path storage the data lives on one node, so pin the database to worker B using a node selector or affinity. In CloudNativePG this goes in the `Cluster` spec under `affinity`. Confirm the field names in its docs.
+
+## Two notes for the real world
+
+- **Backups matter.** CloudNativePG can back up to object storage, and you'd configure that before using it for anything important.
+- **One instance is not high availability.** With `instances: 3` across nodes you get a primary and replicas with automatic failover, which is what you'd run in production.
+
+If you'd like, I can write the full set for this: the storage provisioner install, the `Cluster` manifest, a Secret-based connection for the Rust service, and a NetworkPolicy so only rust-svc can reach the database.
+
+A service mesh would cover the **service-to-service (east-west) traffic** between your pods. In your setup that is mainly go-api to rust-svc, and optionally rust-svc to Postgres. For a first build you don't need one.
+
+## Where it sits
+
+```
+ client --> Gateway (north-south, already covered by Cilium Gateway API)
+                |
+                v
+            go-api  ===== mesh scope =====>  rust-svc  ---> Postgres
+                     mTLS, retries, timeouts,            (mTLS possible,
+                     traffic splitting, metrics           but see below)
+```
+
+The mesh does not replace the Gateway (client to cluster), the CNI (pod IPs and routing) or CoreDNS (names). It adds a layer on top of the calls between your own services.
+
+## What a mesh adds
+
+| Feature | What it gives you here |
+|---|---|
+| **mTLS** | Encrypted traffic and verified identity between go-api and rust-svc, with certificates handled for you |
+| **Authorization** | Rules like "only go-api may call rust-svc" based on workload identity, not just IPs |
+| **Retries, timeouts, circuit breaking** | Resilience without writing it into the Go or Rust code |
+| **Traffic shifting** | Canary releases, such as 10% of requests to a new rust-svc version |
+| **L7 metrics and tracing** | Request rate, errors and latency per service and per gRPC method, with no code changes |
+| **gRPC load balancing** | Spreads individual gRPC calls across rust-svc pods (a plain Kubernetes Service balances per connection, so one long-lived gRPC connection can pin to one pod) |
+
+That last point matters for you, because gRPC uses long-lived HTTP/2 connections. Without a mesh, you handle it in client code or with a headless Service.
+
+## What you already get without a mesh
+
+- **NetworkPolicy** (Cilium) already restricts which pods can talk to which.
+- **Hubble** already shows flows and verdicts between services.
+- **Cilium** can also do L7-aware policy and optional transparent encryption (WireGuard or IPsec) between nodes, without a separate mesh.
+
+So the real extra value of a mesh is per-service mTLS identity, retries and traffic splitting.
+
+## Options
+
+| Option | CNCF level | Notes |
+|---|---|---|
+| **Cilium Service Mesh** | part of Cilium | No new component. Uses the Envoy and eBPF you already run. Smaller feature set than Istio. |
+| **Istio** (sidecar or ambient mode) | Graduated | Richest features, heaviest to learn and run. Ambient mode avoids a sidecar in every pod. |
+| **Linkerd** | Graduated | Lightweight and simple, focused on mTLS and metrics. |
+
+Check each project's current docs for exact feature support and CNCF status before you commit, since these change.
+
+## What a mesh does not cover
+
+- **Pod networking and routing.** That is the CNI.
+- **The edge.** That is the Gateway.
+- **Your database traffic by default.** A mesh can encrypt TCP to Postgres, but the cleaner way is TLS in the database itself, which CloudNativePG supports.
+- **Application-level problems,** such as bad queries or missing idempotency.
+
+## My recommendation
+
+Build it in this order:
+
+1. Get the app working first: Gateway, go-api, rust-svc, Postgres.
+2. Add NetworkPolicy to lock down who can talk to whom.
+3. Use Hubble to watch the traffic.
+4. Then add a mesh as a learning step. Since you already run Cilium, trying **Cilium's mesh features first** costs the least. Try Istio ambient or Linkerd later if you want to compare.
+
+With only a few services, a mesh adds more moving parts than it removes problems. It becomes worthwhile once you have many services, a need for mTLS everywhere, or canary releases.
+
+If you'd like, I can sketch how mTLS and a "only go-api may call rust-svc" rule would look with Cilium, so you can compare it with a full mesh.
+
+I'll assume the names are: **A** is the Go REST API (`go-api`), **B** is the Rust service, and **C** is the new Go service that A calls. Tell me if you meant it differently.
+
+## What microservices usually handle
+
+A microservice owns one business capability, with its own code and (ideally) its own data. Common examples:
+
+| Service | What it does | Typical caller |
+|---|---|---|
+| **Auth / identity** | Checks tokens, users, permissions | Every request, from the API |
+| **Notification** | Sends emails, SMS, push messages | After an event (order placed) |
+| **Orders / payments** | Business rules, transactions | API |
+| **Inventory / catalog** | Stock levels, product data | API, orders |
+| **Search / recommendations** | Queries, ranking | API |
+| **Reporting / analytics** | Aggregates data, produces reports | Scheduled jobs, dashboards |
+
+## My suggestion for C: a notification service
+
+It is simple to write and it is a good fit for a mesh demo, because the caller should survive its failure:
+
+```
+ client --> Gateway --> go-api (A) --gRPC--> rust-svc (B) --SQL--> Postgres
+                           |
+                           +----gRPC----> notify-svc (C, Go)    "send a notice after something is saved"
+```
+
+If C is slow or down, A should still answer the client. That is exactly what timeouts, retries and circuit breaking are for, so you can see the mesh do real work. If you'd rather test mTLS and authorization, an **auth service** that A calls on every request is the other good choice.
+
+## Where the mesh scope lands
+
+The mesh covers all three east-west calls: A to B, A to C, and B to Postgres if you choose to include it.
+
+| Mesh feature | What you'd try with C |
+|---|---|
+| **mTLS and identity** | A's and C's pods each get an identity. Traffic between them is encrypted and verified without code changes. |
+| **Authorization** | "Only A may call C and B." C may not call B or the database. A test: run a `netshoot` pod and see its call to C get denied. |
+| **Timeouts and retries** | Set a short timeout and a limited retry on A to C. Kill C's pod and watch A keep working. |
+| **Circuit breaking** | After repeated failures, calls to C are cut off quickly instead of piling up. |
+| **Canary** | Deploy `notify-svc` v2 and send 10% of A's calls to it. |
+| **Metrics and tracing** | Per-method request rate, errors and latency for A to C, shown in Hubble or Grafana. Add OpenTelemetry to follow one request through A, B and C. |
+| **gRPC load balancing** | Run 2 replicas of C and see calls spread across them, not pinned to one pod. |
+
+## Design choices to make for C
+
+1. **Sync or async.** A direct gRPC call is simplest. For notifications, a message queue (NATS, a CNCF project, or Kafka) is closer to real systems, since A publishes an event and C consumes it. The mesh handles the sync version far better, so start there.
+2. **Data.** Keep C stateless at first, or give it its own table or schema. Avoid sharing B's tables, because that couples the services.
+3. **Contract.** Put the API in a shared `.proto` file. C exposes something like `SendNotification(user_id, message)`.
+4. **Placement.** The earlier lab pinned each service to its own node. To see traffic cross the VXLAN tunnel, put C on a different node than A. With only two workers, A on worker 1 and B and C on worker 2 works.
+
+## Order to build it
+
+1. Get A, B and Postgres working with the Gateway.
+2. Add C, a Go gRPC server with one method that logs and returns OK, and have A call it.
+3. Add NetworkPolicy so only A can reach C.
+4. Turn on the mesh features (start with Cilium's, as discussed) and try the experiments above.
+
+I can write C's `.proto`, the Go server, the A-side client code with a timeout and fallback, and the Deployment and Service manifests if you'd like. Do you want the notification service, or the auth service?
+
+## Observability
+
+It tells you **what your system is doing and why it broke**. It sits alongside everything, not in the request path. Every component sends out signals, and a separate stack collects them.
+
+```
+ Gateway, go-api (A), rust-svc (B), notify-svc (C), Postgres, Cilium, CoreDNS, kubelet
+        |  metrics        |  logs               |  traces              |  flows
+        v                 v                     v                      v
+   Prometheus       Loki / Fluent Bit     OpenTelemetry Collector    Hubble
+        |                 |                     |                      |
+        +-----------------+------ Grafana <-----+----- Jaeger/Tempo ---+
+                              (dashboards, alerts, search)
+```
+
+| Signal | Question it answers | Typical tool |
+|---|---|---|
+| **Metrics** | Is it healthy? How many requests, how many errors, how slow, how much CPU and memory? | Prometheus (CNCF graduated), Grafana |
+| **Logs** | What happened in this pod at 10:42? | Fluent Bit or Loki |
+| **Traces** | Where did this one request spend its time across A, then B, then C, then Postgres? | OpenTelemetry and Jaeger (both CNCF) |
+| **Network flows** | Who talked to whom, and was it allowed or dropped? | Hubble (comes with Cilium) |
+
+**What it is used for in your project:**
+- Seeing that a request to A was slow because C timed out, not because of the database.
+- Alerting when the error rate rises or Postgres storage fills up.
+- Confirming that the mesh retries, timeouts and canary split behave as configured.
+- Debugging a NetworkPolicy that blocks a call, using Hubble's drop verdicts.
+- Capacity planning, such as when a node runs out of memory.
+
+Without it, you only find out about problems when a user complains and you read logs one pod at a time.
+
+**Where to start:** Hubble is already part of Cilium, so enable it first (`hubble.relay.enabled=true`, `hubble.ui.enabled=true`). Then add Prometheus and Grafana, then OpenTelemetry tracing in the Go and Rust code.
+
+## Key management
+
+It protects the **secrets and cryptographic keys** your system relies on. It touches almost every layer.
+
+```
+ Where keys and secrets live in your setup
+
+ Cluster itself      etcd data (holds every Secret)         -> encryption at rest, KMS
+                     API server / kubelet certificates      -> kubeadm rotates, you monitor
+ Network             Cilium WireGuard/IPsec keys            -> handled by Cilium
+                     Mesh mTLS certificates                 -> issued by the mesh CA
+ Edge                TLS cert for api.example.com           -> cert-manager + Let's Encrypt
+ Applications        Postgres password, API keys, tokens    -> Secrets, ideally external vault
+ Supply chain        Image signing keys                     -> Sigstore / cosign
+```
+
+| Need | Common tool |
+|---|---|
+| Store app secrets safely | Kubernetes Secrets are only base64-encoded by default. Use an external manager (HashiCorp Vault, or a cloud one such as AWS Secrets Manager) together with the **External Secrets Operator** or the CSI Secrets Store driver. |
+| Encrypt Secrets in etcd | The API server's `EncryptionConfiguration`, ideally with a KMS provider so the master key is not on disk. |
+| Issue and renew TLS certificates | **cert-manager** (CNCF). |
+| Give each workload an identity for mTLS | **SPIFFE/SPIRE** (CNCF graduated), or the mesh's built-in CA. |
+| Sign container images | cosign (Sigstore). |
+
+**What it is used for in your project:**
+- The Postgres password that CloudNativePG creates and the Rust service reads should not be in Git or in plain manifests.
+- HTTPS on your Gateway needs a certificate that renews automatically.
+- mTLS between A, B and C needs certificates issued and rotated with no manual work.
+- If someone gets a copy of etcd or a backup, encrypted Secrets stay unreadable.
+
+**Where to start in the lab:**
+1. Use Kubernetes Secrets for the DB credentials (CloudNativePG generates them) and keep them out of Git.
+2. Add cert-manager when you add HTTPS to the Gateway.
+3. Let the mesh issue the mTLS certificates for you.
+4. Later, try Vault with External Secrets, and etcd encryption at rest.
+
+## How they relate
+
+Observability watches what the system does, and key management controls who is allowed to do it. They meet in places like audit logs (who read which Secret) and certificate expiry alerts (Prometheus warning before a cert runs out).
+
+## Suggested order for your project
+
+1. App working: Gateway, A, B, C, Postgres.
+2. Hubble on, then Prometheus and Grafana (observability basics).
+3. NetworkPolicy and the mesh (identity and mTLS).
+4. cert-manager for HTTPS.
+5. Tracing with OpenTelemetry, then external secrets and etcd encryption.
+
+Do you want me to write the Helm values for Hubble, Prometheus and Grafana first, or the cert-manager and Gateway TLS setup?
+
+Quick status: the SVG is built and checked, and I'm sending it now. After that comes the ASCII version, a table of which protocols run where, and the issues I found in this architecture.
+
+The SVG is in `k8s-lab-architecture.svg`. I rendered it and checked that it has no overlapping text. The ASCII version follows, then the protocols and the issues I found.
+
+I assumed A = go-api, B = rust-svc, C = notify-svc, and that Cilium has replaced Flannel.
+
+## ASCII diagram
+
+```
+                            Client (browser / curl)
+                                        |
+                                        |  HTTPS :443 (TLS)
+                                        v
+                  +-------------------------------------------+
+                  | Cilium Gateway API (Envoy)                |
+                  | LB IP 192.168.17.200 (LB-IPAM + L2)       |
+                  | TLS certs: cert-manager                   |
+                  +-------------------------------------------+
+                                        |  HTTP :8080
+ ======= VMware network 192.168.17.0/24 | Cilium VXLAN UDP 8472 | pods 10.244.0.0/16 =======
++------------------------+  +------------------------+  +------------------------+
+| CONTROL PLANE          |  | WORKER 1 (data A)      |  | WORKER 2 (data B)      |
+| 192.168.17.135 tainted |  | go-api (A)             |  | notify-svc (C, Go)     |
+| kube-apiserver :6443   |  |  REST HTTP :8080       |  |  gRPC :50052           |
+| etcd :2379             |  | Prometheus, Grafana    |  | rust-svc (B)           |
+| scheduler              |  | Loki, Jaeger, OTel     |  |  gRPC :50051           |
+| controller-manager     |  | Hubble relay + UI      |  | Postgres (CNPG)        |
+| CoreDNS :53            |  | cert-manager           |  |  SQL :5432 over TLS    |
+| Cilium operator        |  | CNPG operator          |  | PV (local-path disk)   |
+|                        |  | local-path provisioner |  |                        |
+|                        |  |                        |  |                        |
+| Cilium agent (eBPF)    |  | Cilium agent (eBPF)    |  | Cilium agent (eBPF)    |
+| kubelet, containerd    |  | kubelet, containerd    |  | kubelet, containerd    |
++------------------------+  +------------------------+  +------------------------+
+
+ request  : client -> Gateway -> A --gRPC--> B --SQL/TLS--> Postgres
+                                   \--gRPC--> C
+ control  : kubelet / cilium-agent -> apiserver :6443 -> etcd :2379
+ dns      : pod -> CoreDNS 10.96.0.10:53
+ telemetry: /metrics scrape -> Prometheus; OTLP :4317 -> Jaeger; flows -> Hubble :4245
+ secrets  : cert-manager (TLS), Secrets + etcd encryption, mesh mTLS identity
+ policy   : CiliumNetworkPolicy default deny; mesh: mTLS, retries, timeouts
+```
+
+## Protocols by hop
+
+| Hop | Protocol | Port |
+|---|---|---|
+| Client to Gateway | HTTPS (TLS, HTTP/1.1 or HTTP/2) | 443 |
+| Gateway to A | HTTP/1.1 (add TLS later) | 8080 |
+| A to B, A to C | gRPC over HTTP/2 (mTLS from the mesh) | 50051, 50052 |
+| B to Postgres | PostgreSQL wire protocol over TLS | 5432 |
+| kubectl, kubelet, agents to API server | HTTPS | 6443 |
+| API server to etcd | gRPC over TLS | 2379 (peers 2380) |
+| API server to kubelet | HTTPS | 10250 |
+| Pod to CoreDNS | DNS over UDP and TCP | 53 |
+| Pod traffic between nodes | VXLAN | UDP 8472 |
+| Cilium health, Hubble | TCP | 4240, 4244/4245 |
+| Metrics and traces | HTTP `/metrics` scrape, OTLP gRPC or HTTP | 4317, 4318 |
+
+## Issues with the current architecture
+
+**Fix before building**
+
+1. **Cilium state is unconfirmed.** Your last `kubectl describe node` output still showed Flannel annotations. Check that Flannel is gone, that kube-proxy replacement is on (Gateway API needs it), and that the Gateway API CRD version matches your Cilium release. Also check Cilium's compatibility notes for Kubernetes 1.34 and your kernel 7.0.
+2. **VMware network mode.** The Gateway's L2-announced IP is only reachable by clients on the same L2 segment, so use bridged networking, not NAT. Give every VM a static or reserved IP, pick the LB IP outside the DHCP range, and allow UDP 8472, TCP 4240, 6443 and 10250 between the VMs.
+3. **Control-plane taint.** It is removed today. Re-add it once the workers join, or app pods keep landing on the control plane.
+4. **Worker 2 is a weak point.** B, C and Postgres, plus its local-disk volume, all sit on one node. If that node dies, you lose the database and two services. Set up CloudNativePG backups to S3-compatible storage, move C to worker 1, and later run 3 Postgres instances with replicated storage.
+5. **One control-plane node, one etcd member.** This is fine for a lab, but take regular etcd snapshots.
+
+**Should fix**
+
+6. **The observability stack is heavy.** Prometheus, Grafana, Loki, Jaeger and OTel together need a lot of RAM on worker 1. Start with Hubble, Prometheus and Grafana, and add the rest later.
+7. **Run one mesh only.** Check the maturity of Cilium's mTLS features for your version in its docs. If you want a fuller mesh, try Istio ambient instead of Cilium's, not alongside it.
+8. **Parts of the path are plaintext.** Gateway to A is plain HTTP, and A to B and C stay plain gRPC until the mesh enables mTLS. Turn on database TLS too.
+9. **A depends on C synchronously.** Give the call a short timeout and a fallback so a C outage doesn't fail A's requests, or switch to async messaging with NATS later.
+10. **Long-lived gRPC connections stick to one replica.** Use mesh load balancing or client-side balancing, or you won't see traffic spread across pods.
+11. **Secrets are not encrypted in etcd by default.** Enable encryption at rest and keep Secrets out of Git.
+12. **There is no image registry.** You have to import images into each node's containerd by hand. A small in-cluster registry or GHCR removes that step.
+13. **Resource requests, limits and health probes are missing.** Add them to every Deployment before the observability stack competes for RAM.
+14. **MTU.** VXLAN adds about 50 bytes of overhead. Cilium usually detects this, but check path MTU if large requests stall.
+
+A good order from here: confirm item 1, then 2 and 3, then build A, B and Postgres, and add C, observability and the mesh afterwards.
+
+Trace one request hop by hop and capture at several points along its path. Compare what you see at each point to find where a packet disappears or changes. Cilium adds two helpers: **Hubble** (flow-level view, no root) and **eBPF-aware tools** (`cilium monitor`, `pwru`).
+
+## The path to trace
+
+Use cross-node A to B (gRPC :50051) as the example:
+
+```
+ A pod eth0 -> lxcAAAA (W1) -> [Cilium eBPF] -> cilium_vxlan -> ens33 (W1)
+      ==== UDP 8472 over VMware network ====
+ ens33 (W2) -> cilium_vxlan -> [Cilium eBPF] -> lxcBBBB (W2) -> B pod eth0
+```
+
+Two behaviours surprise people:
+- **With kube-proxy replacement, you will not see the ClusterIP on the wire.** Cilium rewrites the Service address to a pod IP when the app connects, so `tcpdump` shows `10.244.x.x`, not `10.96.x.x`. Use `cilium-dbg service list` to see the mapping.
+- **Gateway TLS ends at Envoy.** Before Envoy you see encrypted traffic, and after it plain HTTP. With node-to-node encryption enabled (WireGuard), `ens33` shows UDP 51871 instead of 8472, so capture inside the tunnel on `cilium_vxlan` instead.
+
+## Step 1: Hubble, the first stop
+
+Hubble records every flow with a verdict, so start here:
+
+```bash
+cilium hubble port-forward &            # once; needs Hubble Relay enabled
+hubble status
+
+hubble observe --pod demo/go-api --follow
+hubble observe --from-pod demo/go-api --to-pod demo/rust-svc
+hubble observe --verdict DROPPED --follow       # drops and the reason
+hubble observe --protocol dns --pod demo/go-api # CoreDNS lookups
+hubble observe --type trace:to-network          # packets leaving a node
+```
+
+Read the output as `source -> destination | type | verdict`. Verdicts `FORWARDED` and `DROPPED` (with a reason such as "Policy denied") tell you quickly whether policy or the network is at fault. HTTP and gRPC details need L7 visibility turned on, which comes with an L7 policy or the mesh features.
+
+## Step 2: Cilium's own packet monitor
+
+```bash
+# pick the agent on the node you care about
+kubectl -n kube-system get pods -l k8s-app=cilium -o wide
+kubectl -n kube-system exec <cilium-pod> -- cilium-dbg monitor -t drop
+kubectl -n kube-system exec <cilium-pod> -- cilium-dbg monitor --related-to <endpoint-id>
+```
+
+Get the endpoint ID of a pod with `cilium-dbg endpoint list`. In older Cilium versions the command is `cilium` instead of `cilium-dbg`.
+
+## Step 3: tcpdump at each hop
+
+Capture the same flow at every point and see where it stops:
+
+| Where | Command | What you learn |
+|---|---|---|
+| Inside the pod | `kubectl debug -it <pod> --image=nicolaka/netshoot --target=<container>` then `tcpdump -ni eth0 port 50051` | What the app sends and receives |
+| Pod's veth on the node | `sudo tcpdump -ni lxcXXXX port 50051` | Packets entering or leaving Cilium |
+| VXLAN device | `sudo tcpdump -ni cilium_vxlan port 50051` | The inner packet with pod IPs, before or after encapsulation |
+| Node NIC | `sudo tcpdump -ni ens33 udp port 8472` | The wrapped packet on the VMware network |
+| Peer node, same points | repeat on worker 2 | Whether it arrived, and where it went missing |
+
+Find a pod's `lxc` interface:
+```bash
+kubectl exec <pod> -- cat /sys/class/net/eth0/iflink     # prints N
+ip -o link | grep "^N:"                                    # on that node
+```
+You can also run `tcpdump` in the pod's network namespace without a debug container: `sudo nsenter -t $(crictl inspect --output go-template --template '{{.info.pid}}' <container-id>) -n tcpdump -ni eth0`.
+
+Save to a file with `-w trace.pcap` and open it in Wireshark. Wireshark expects VXLAN on port 4789, so use **Analyze, Decode As, UDP port 8472, VXLAN** to see the inner packets.
+
+Match a packet across capture points by TCP sequence number, or use `-vv` and the source and destination ports.
+
+## Step 4: Check the state Cilium keeps
+
+When packets vanish, look at the tables the eBPF programs use:
+
+```bash
+kubectl -n kube-system exec <cilium-pod> -- cilium-dbg service list        # Service -> pod IPs
+kubectl -n kube-system exec <cilium-pod> -- cilium-dbg bpf lb list
+kubectl -n kube-system exec <cilium-pod> -- cilium-dbg bpf ct list global  # connection tracking
+kubectl -n kube-system exec <cilium-pod> -- cilium-dbg bpf tunnel list     # VXLAN peers
+kubectl -n kube-system exec <cilium-pod> -- cilium-dbg bpf ipcache list    # IP -> identity
+kubectl -n kube-system exec <cilium-pod> -- cilium-dbg endpoint list       # policy enforcement per pod
+cilium connectivity test                                                   # built-in end-to-end test
+```
+
+## Step 5: Find kernel-level drops with pwru
+
+If Hubble and `tcpdump` disagree (the packet reaches `lxc` but never arrives), trace the kernel path:
+
+```bash
+sudo pwru 'host 10.244.1.15 and tcp port 50051'
+```
+It prints each kernel function the packet passes through, ending with the drop function. It needs a kernel with BTF and root access, and is a separate tool to install from its GitHub page.
+
+## Where to look by symptom
+
+| Symptom | Check first |
+|---|---|
+| Client cannot reach the Gateway IP | `arping` from the client, `kubectl get gateway`, `cilium-dbg status` for L2 announcements, VMware network mode |
+| Gateway works, A is not reached | `hubble observe --to-pod demo/go-api`, HTTPRoute status, `cilium-envoy` logs |
+| A to B fails only cross-node | `tcpdump` on `ens33` for UDP 8472 on both nodes, VMware firewall, MTU, `bpf tunnel list` |
+| Verdict `DROPPED` with "Policy denied" | `kubectl get cnp -A`, `cilium-dbg endpoint list` |
+| Name lookup fails | `hubble observe --protocol dns`, CoreDNS logs (add the `log` plugin to the Corefile) |
+| Large requests hang, small ones work | MTU: compare `ip link` MTU on `cilium_vxlan` and `ens33` (VXLAN needs ~50 bytes spare) |
+
+## A first exercise
+
+1. Run `hubble observe --follow` in one terminal.
+2. In another, `curl` the Gateway IP.
+3. Watch the flows appear in order: Gateway, A, B, then Postgres.
+4. Repeat with `tcpdump` on `lxc`, `cilium_vxlan` and `ens33`, once A and B are on different nodes.
+
+You can only see the VXLAN step (the wrapped UDP 8472 packets on `ens33`) after you add the second worker. Until then, every flow stays on one node.
+
+I can write a small script that finds a pod's `lxc` interface and starts `tcpdump` at all four points at once, if you want that.
+
+Yes. Wireshark works well for this setup. You capture on the VMs with `tcpdump`, then analyze the `.pcap` files in Wireshark on your own machine, or stream the capture live.
+
+## 1. Capture on the VMs
+
+Capture at several hops, as in the earlier trace (use the exact pod IPs and `lxc` names from your cluster):
+
+```bash
+# Node NIC: the wrapped packets on the VMware network
+sudo tcpdump -ni ens33 -s0 udp port 8472 -w /tmp/w1-ens33.pcap
+
+# VXLAN device: the inner packets with pod IPs
+sudo tcpdump -ni cilium_vxlan -s0 'host 10.244.1.15 and tcp port 50051' -w /tmp/w1-vxlan.pcap
+
+# A pod's veth
+sudo tcpdump -ni lxcXXXX -s0 -w /tmp/w1-lxc.pcap
+```
+
+Use specific interfaces, not `-i any`. With `any`, the same packet appears several times (once per interface) and the pcap becomes confusing.
+
+Stop with Ctrl-C, then copy the files over:
+```bash
+scp iamcloud@192.168.17.135:/tmp/*.pcap .
+```
+
+### Live capture without copying files
+
+```bash
+ssh iamcloud@192.168.17.135 "sudo tcpdump -U -s0 -ni ens33 -w - udp port 8472" | wireshark -k -i -
+```
+This needs passwordless `sudo` for `tcpdump` on the VM. Wireshark also has a built-in SSH capture option (`sshdump`) that does the same from its interface list.
+
+If your Ubuntu VM has a desktop, you can also run Wireshark directly on it. Add yourself to the `wireshark` group so you don't need root.
+
+## 2. Teach Wireshark about the tunnel
+
+Wireshark decodes VXLAN on UDP 4789 by default, but Cilium uses **UDP 8472**. In Wireshark: **Analyze, Decode As, UDP port 8472, VXLAN**. After that, a packet on `ens33` shows two layers:
+
+- **Outer:** node IPs (`192.168.17.x`), the carrier.
+- **Inner:** pod IPs (`10.244.x.x`), the real traffic between A and B.
+
+Cilium also puts the sender's security identity into the VXLAN VNI field, so the `vxlan.vni` value tells you which Cilium identity sent the packet.
+
+## 3. Useful display filters
+
+| Goal | Filter |
+|---|---|
+| Only the tunnel traffic | `udp.port == 8472` or `vxlan` |
+| One pod's traffic | `ip.addr == 10.244.1.15` |
+| The A to B gRPC flow | `tcp.port == 50051` |
+| DNS lookups | `dns` |
+| Postgres traffic | `tcp.port == 5432` or `pgsql` |
+| Retransmits and resets | `tcp.analysis.retransmission \|\| tcp.flags.reset == 1` |
+| ICMP errors (fragmentation, unreachable) | `icmp.type == 3` |
+| Slow handshakes | `tcp.flags.syn == 1 && tcp.flags.ack == 0` |
+
+Handy views: **Statistics, Conversations** (who talks to whom), **Statistics, I/O Graphs** (spikes and gaps), **Analyze, Follow, TCP Stream**, and **Statistics, Flow Graph** for the packet sequence.
+
+## 4. What Wireshark can and cannot read
+
+- **Plain gRPC on port 50051:** Wireshark doesn't recognize it automatically. Use **Decode As, TCP port 50051, HTTP2** and you can see the gRPC calls and headers. This works only before mTLS is enabled.
+- **TLS traffic** (Gateway HTTPS, Postgres with TLS, mesh mTLS): the contents are encrypted. Wireshark shows only handshake details such as the TLS version and certificate. To decrypt, the Go or Rust app has to write TLS session keys to a file (`KeyLogWriter` in Go's `tls.Config`, a key-log option in `rustls`), then point Wireshark at it in **Preferences, Protocols, TLS, (Pre)-Master-Secret log filename**. Do this only in the lab.
+- **Node-to-node encryption:** if you turn on Cilium WireGuard, `ens33` shows UDP 51871 that Wireshark can't read. Capture on `cilium_vxlan` or `lxc` instead, where the packet is not yet encrypted.
+- **Service IPs:** with kube-proxy replacement, you will not see `10.96.x.x` on the wire. You see the pod IP, because Cilium translates the address in the socket layer.
+
+## 5. Comparing captures from several points
+
+1. Make a request while all captures run.
+2. Open the files side by side.
+3. Match the same packet using the TCP sequence number or the source port.
+4. Find the last hop where it appears. The next hop is where it was dropped or changed.
+
+Keep VM clocks synced (`chrony`), because timestamps across VMs are otherwise unreliable.
+
+## Wireshark or Hubble?
+
+| Use | When |
+|---|---|
+| **Hubble** | First look: verdicts, policy drops, DNS, who talked to whom. No capture files. |
+| **Wireshark** | Packet-level detail: retransmits, MTU problems, handshakes, protocol errors, exact bytes. |
+| **Kubeshark** | A Wireshark-like view of API and gRPC traffic inside Kubernetes, without writing captures by hand. |
+
+Use Hubble to find the failing hop, then capture that hop and open it in Wireshark.
+
+Capturing across two nodes only becomes useful once worker 2 exists. Until then, practice with one node: capture on `lxc` and `cilium_vxlan` while A calls B and you'll see the inner gRPC flow.
+
+If you'd like, I can write a script that finds the `lxc` interface for a given pod and captures on the pod, `cilium_vxlan` and `ens33` at once into three labeled pcap files.
+
+Here are the protocols grouped by layer, with where each one shows up in your setup.
+
+## Link and network layers (L2 and L3)
+
+| Protocol | Where it appears |
+|---|---|
+| **Ethernet** | Between the VMs on the VMware network, and between a pod's veth and the node |
+| **ARP** | Hosts find each other's MAC addresses on `192.168.17.0/24`. Cilium's L2 announcement answers ARP for the Gateway's LB IP (`192.168.17.200`). |
+| **IPv4** | Node IPs (`192.168.17.x`), pod IPs (`10.244.x.x`), Service IPs (`10.96.x.x`) |
+| **ICMP** | `ping`, plus "fragmentation needed" errors that matter for MTU problems with VXLAN |
+| **DHCP** | How your VMs get IPs today. Replace it with static or reserved addresses for a cluster. |
+
+## Tunnel and encryption (between nodes)
+
+| Protocol | Where it appears |
+|---|---|
+| **VXLAN (UDP 8472)** | Cilium's default tunnel carrying pod traffic between nodes |
+| **WireGuard (UDP 51871)** | Only if you enable Cilium's node-to-node encryption |
+
+## Transport layer (L4)
+
+| Protocol | Where it appears |
+|---|---|
+| **TCP** | Nearly everything: HTTPS, gRPC, Postgres, the API server, etcd |
+| **UDP** | DNS lookups, VXLAN, WireGuard |
+
+## Security layer
+
+| Protocol | Where it appears |
+|---|---|
+| **TLS 1.2 / 1.3** | Client to Gateway (HTTPS), API server, etcd, Postgres connections |
+| **mTLS** | Service-to-service identity between A, B and C once the mesh is on |
+
+## Application layer (L7)
+
+| Protocol | Where it appears |
+|---|---|
+| **HTTP/1.1 and HTTP/2** | Client to Gateway, Gateway to go-api (A) |
+| **gRPC** (over HTTP/2) | A to B, A to C, API server to etcd, Hubble, OTLP traces |
+| **REST over HTTP** | Your Go API's external interface, and the Kubernetes API itself |
+| **PostgreSQL wire protocol** | Rust service (B) to Postgres, port 5432 |
+| **DNS** | Pods asking CoreDNS (UDP and TCP 53) to resolve names like `rust-svc.demo.svc.cluster.local` |
+| **Prometheus scrape** (HTTP `/metrics`) | Prometheus pulling metrics from pods and nodes |
+| **OTLP** (gRPC or HTTP) | Apps sending traces and metrics to the OpenTelemetry Collector |
+| **SSH** | You to the VMs, and remote `tcpdump` capture |
+| **NTP** | Keeping VM clocks aligned (`chrony`), which matters for certificates and for comparing captures |
+
+## How they stack for one request
+
+```
+ Client -> Gateway     Ethernet / IPv4 / TCP / TLS / HTTP(1.1 or 2)
+ Gateway -> A          IPv4 / TCP / HTTP/1.1
+ A -> B (other node)   gRPC / HTTP/2 / TCP / IPv4 (pod IPs)
+                        wrapped in: VXLAN / UDP 8472 / IPv4 (node IPs) / Ethernet
+ B -> Postgres         PostgreSQL protocol / TLS / TCP / IPv4
+ any pod -> name       DNS / UDP 53
+```
+
+## Protocols that you do not use here
+
+- **BGP.** Cilium can use it to advertise routes, but your lab uses L2 announcements. In real data centers BGP is common.
+- **Geneve.** An alternative tunnel format to VXLAN. Cilium supports it, but VXLAN is the default.
+- **IPv6.** Not enabled unless you turned on dual-stack.
+- **HTTP/3 (QUIC).** Not used in this stack by default.
+
+I can map these to the exact capture filters and Wireshark decoders for each one if you want to look at them one by one.
+
+Measure each layer on its own first, then the whole request path. That way, when the numbers are bad, you know which layer caused it. Always take a baseline before you change anything (enable the mesh, WireGuard, NetworkPolicy).
+
+## What to measure
+
+| Metric | Meaning | Why it matters |
+|---|---|---|
+| **Latency** (p50, p95, p99) | How long a request takes | Averages hide slow outliers, so look at percentiles |
+| **Throughput** | Requests per second, or Gbit/s | Capacity |
+| **Error rate** | Failed or timed-out requests | Failures under load show up here first |
+| **Saturation** | CPU, memory, disk, network use | Shows what runs out first |
+
+## 1. VM and node health (VMware)
+
+```bash
+kubectl top nodes
+kubectl top pods -A --sort-by=cpu
+```
+This needs metrics-server installed. On the VM:
+```bash
+htop              # CPU, memory
+vmstat 1          # run queue, swap (should be 0)
+iostat -x 1       # disk latency, matters for Postgres
+```
+Check the VMware settings too: CPU and RAM reservation, a paravirtual NIC (`vmxnet3`, not `e1000`), and avoid memory ballooning. Overcommitted VMs cause confusing latency spikes.
+
+## 2. Raw network between pods
+
+Compare same-node with cross-node, since the second path adds VXLAN:
+
+```bash
+kubectl create namespace perf
+kubectl -n perf run iperf-server --image=networkstatic/iperf3 -- -s
+kubectl -n perf get pod iperf-server -o wide                 # note its pod IP
+kubectl -n perf run iperf-client --rm -it --restart=Never --image=networkstatic/iperf3 -- -c <server-pod-ip> -t 20 -P 4
+```
+To force the node, add `--overrides` with a `nodeName`, or use `nodeSelector` in a manifest. Use `-u` for UDP and `-R` for the reverse direction.
+
+Latency between pods: `ping` and `qperf`, or `netperf` (`TCP_RR` measures request and response latency).
+
+Cilium's CLI also has a built-in network performance test (`cilium connectivity perf`). Check `cilium connectivity perf --help` for your version.
+
+On one machine, compare these numbers:
+- Pod to pod, same node.
+- Pod to pod, across nodes (VXLAN).
+- VM to VM directly (the physical ceiling).
+- With and without WireGuard or the mesh enabled.
+
+A large gap between cross-node and VM-to-VM points at the tunnel, MTU, or CPU on the VM.
+
+## 3. The Gateway and Go API (HTTP)
+
+Run a load generator from inside the cluster (to measure the app) and from outside (to include the Gateway):
+
+```bash
+# simple and quick
+hey -z 30s -c 50 http://192.168.17.200/api/health
+# or
+wrk -t4 -c100 -d30s --latency http://192.168.17.200/api/health
+```
+For realistic scenarios with ramp-up and pass/fail thresholds, use **k6** (a CNCF-adjacent Grafana project, scripts in JavaScript). **Fortio** (from the Istio project) works for both HTTP and gRPC.
+
+Raise load step by step (10, 50, 100, 200 concurrent) and note where latency climbs. That knee in the curve is your capacity.
+
+## 4. gRPC between A, B and C
+
+```bash
+ghz --insecure --proto service.proto --call svc.Service/Method \
+    -d '{"id":1}' -c 50 -z 30s rust-svc.demo.svc.cluster.local:50051
+```
+Run it from a pod in the cluster. Check these things:
+- Whether calls spread across all replicas of B (long-lived connections can pin to one pod).
+- p99 latency with and without the mesh.
+- Behavior when you kill one pod during the test.
+
+## 5. Postgres
+
+```bash
+kubectl -n demo exec -it pg-1 -- pgbench -i -s 10 app          # initialise test data
+kubectl -n demo exec -it pg-1 -- pgbench -c 20 -j 4 -T 60 app  # 20 clients, 60 seconds
+```
+Look at transactions per second and latency, and watch `iostat` on the node. With local-path storage, disk speed on that VM often limits Postgres more than CPU does. Compare with `fio` on the same disk. Also use `pg_stat_statements` to see slow queries.
+
+## 6. See where the time goes during a test
+
+| Tool | What it shows |
+|---|---|
+| **Grafana and Prometheus** | CPU, memory, request rates, error rates, per-pod use while the load runs. Useful dashboards: node-exporter, Kubernetes compute resources, Cilium, Hubble. |
+| **Hubble metrics** | HTTP and gRPC rates and latencies per service pair, drops, DNS errors (needs the relevant metrics enabled) |
+| **Jaeger or Tempo traces** | Which hop is slow for a single request: A, B, C or the database |
+| **`cilium-dbg metrics list`** | Datapath counters, drops, map pressure |
+| **Go `pprof` and Rust `flamegraph`** | Where CPU goes inside your own code |
+
+The easiest way to find a bottleneck: run the load test, then open Grafana and see which resource hits its limit first.
+
+## 7. Cluster-level checks
+
+- **DNS:** `dnsperf` against CoreDNS, and watch CoreDNS CPU and latency. Poor DNS performance is a common hidden cause of slow requests.
+- **Pod start time:** `kubectl rollout restart` and time how long pods take to become Ready.
+- **API server:** `kubectl get --raw /metrics | grep apiserver_request_duration`. For stress tests, `kube-burner` exists, though your lab won't need it.
+- **etcd:** `etcdctl check perf` (needs the etcd client and certs). Slow disks hurt etcd the most.
+
+## 8. Method that works
+
+1. Record the baseline: one node, no mesh, no encryption, no NetworkPolicy.
+2. Change one thing at a time (add the second node, then NetworkPolicy, then mesh mTLS, then WireGuard) and rerun the same tests.
+3. Keep the load generator off the node being tested, or you measure your own test tool.
+4. Run each test long enough (30 to 60 seconds) and repeat it 3 times.
+5. Put the results in a table: test, setting, throughput, p50, p95, p99, errors.
+
+## Limits of a VMware lab
+
+- The numbers show how your stack behaves and how settings compare. They are not production capacity numbers.
+- Results depend on the host machine's CPU and disk, and on other VMs competing for them.
+- Cross-node numbers mean little until worker 2 exists, since all traffic stays on one node today.
+
+If you'd like, I can write a k6 script and a test plan for your Gateway to go-api to rust-svc to Postgres path, with a results table to fill in.
+
+Use the second laptop as an **external load generator**. It plays the role of real clients, so the test includes the whole path: network, Gateway, go-api, rust-svc and Postgres. You watch the cluster side while the laptop sends the traffic.
+
+## 1. Connect the laptop to the cluster
+
+```
+ Laptop (k6 / wrk / hey)  --->  192.168.17.200 (Gateway LB IP)  --->  your cluster
+      [load generator]            same LAN as the VMs
+```
+
+- **Network:** the laptop must reach `192.168.17.x`. This works if VMware uses **bridged** networking and both machines are on the same router. In NAT mode the laptop cannot reach the VMs, so switch to bridged, or forward a port as a workaround.
+- **Use Ethernet if you can.** Wi-Fi adds random latency that looks like a cluster problem.
+- **Check reachability first:**
+```bash
+ping 192.168.17.135                      # the VM
+curl -v http://192.168.17.200/healthz    # the Gateway (use your own path)
+```
+If the Gateway IP doesn't answer but the VM does, it's usually the L2 announcement, a firewall, or the VMware network mode, not the app.
+
+## 2. Install a tool on the laptop
+
+Pick **k6** to start, since it gives pass/fail thresholds and clear percentile output:
+
+```bash
+# Ubuntu/Debian: see k6.io docs for the current install steps
+# macOS:   brew install k6
+# Windows: winget install k6
+```
+Quick alternatives: `hey` or `wrk` (`hey -z 30s -c 50 http://192.168.17.200/api/health`).
+
+## 3. A first k6 script
+
+Save as `test.js`:
+
+```javascript
+import http from 'k6/http';
+import { check, sleep } from 'k6';
+
+export const options = {
+  stages: [
+    { duration: '30s', target: 10 },   // warm up
+    { duration: '1m',  target: 50 },   // normal load
+    { duration: '1m',  target: 100 },  // heavier
+    { duration: '30s', target: 0 },    // ramp down
+  ],
+  thresholds: {
+    http_req_failed:   ['rate<0.01'],   // under 1% errors
+    http_req_duration: ['p(95)<500'],   // 95% under 500 ms
+  },
+};
+
+const BASE = 'http://192.168.17.200';
+
+export default function () {
+  const res = http.get(`${BASE}/api/items`);     // use your real endpoint
+  check(res, { 'status is 200': (r) => r.status === 200 });
+  sleep(1);
+}
+```
+Run it:
+```bash
+k6 run test.js
+```
+Read these lines in the output: `http_req_duration` (avg, p90, p95, max), `http_req_failed`, `http_reqs` (requests per second), and whether the thresholds passed.
+
+## 4. Test each part of the path separately
+
+Create endpoints that exercise one layer at a time, so you can see where latency is added:
+
+| Test | Endpoint does | Shows the cost of |
+|---|---|---|
+| 1 | Returns a fixed string in go-api | Laptop, network, Gateway, go-api only |
+| 2 | go-api calls rust-svc, which returns a constant | Plus the gRPC hop (and VXLAN once on separate nodes) |
+| 3 | rust-svc reads from Postgres | Plus the database |
+| 4 | Full flow including notify-svc (C) | The whole chain |
+
+The difference in p95 between tests 1, 2, 3 and 4 is the cost of each added hop.
+
+## 5. Types of test to run
+
+| Type | What to do | What you learn |
+|---|---|---|
+| **Smoke** | 1 to 2 users for 30 s | The test script and the path work |
+| **Load** | Normal expected load for 5 to 10 min | Typical latency and resource use |
+| **Stress** | Keep raising users until errors appear | The breaking point and what fails first |
+| **Spike** | Jump suddenly from 10 to 200 users | How it handles bursts and recovers |
+| **Soak** | Moderate load for 1 to 2 hours | Memory leaks, slow degradation |
+
+Start with smoke, then load, then stress. For the stress test, add stages that climb (100, 200, 400) until the thresholds fail.
+
+## 6. Watch the cluster while the test runs
+
+On the VM or through Grafana:
+
+```bash
+watch -n2 kubectl top pods -A --sort-by=cpu
+kubectl top nodes
+htop                                      # on the VM
+hubble observe --verdict DROPPED --follow
+kubectl get pods -A -w                    # restarts, OOMKills
+```
+In Grafana, watch CPU and memory per pod, request rate, error rate and Postgres connections. The component that reaches its limit first is your bottleneck. Typical culprits in a lab like this:
+
+| What you see | Likely cause |
+|---|---|
+| CPU at 100% on one VM | Not enough vCPUs, or the observability stack competing |
+| Latency climbs while CPU is low | Waiting on the database, a connection pool limit, or disk |
+| Errors start at a steady request rate | A timeout, a pool limit, or pod resource limits |
+| Only one B pod busy | gRPC connections pinned to one replica |
+| Spikes at regular intervals | Garbage collection, scraping, or VMware host contention |
+
+## 7. Keep the test valid
+
+- **Check the laptop itself.** If its CPU is above ~70% during the test, the laptop is the bottleneck. Use a lighter tool, or lower the load.
+- **Plug the laptop into power** and disable sleep.
+- **Repeat each test 3 times** and compare. One run proves little.
+- **Change one thing at a time.** Test the baseline first, then after adding the second node, then NetworkPolicy, then the mesh, then WireGuard.
+- **Warm up first.** Caches and connection pools need time, so ignore the first 30 s.
+- **Use realistic data.** An empty database makes everything look fast.
+- **Keep the same VM size** between runs, and note the Cilium and app versions.
+- **Close other heavy VMs and apps** on the host machine.
+
+## 8. Record the results
+
+| Date | Setup | Test | Users | Req/s | p50 | p95 | p99 | Errors | Bottleneck |
+|---|---|---|---|---|---|---|---|---|---|
+| | 1 node, no mesh | Gateway to go-api | 50 | | | | | | |
+| | 1 node, no mesh | Full path | 50 | | | | | | |
+| | 3 nodes, no mesh | Full path | 50 | | | | | | |
+| | 3 nodes, mesh on | Full path | 50 | | | | | | |
+
+Plotting p95 against users for each setup shows the effect of every change.
+
+## Optional: send k6 results to Grafana
+
+k6 can write its metrics into Prometheus (the `experimental-prometheus-rw` output), so test results appear next to your cluster metrics on one dashboard. It needs Prometheus configured to accept remote writes, so add it after the basic tests work. Check the k6 docs for the current flags.
+
+## Order for you
+
+1. Fix the network (bridged VMware) and confirm `curl` from the laptop works.
+2. Run a smoke test against a trivial endpoint.
+3. Build the baseline table with tests 1 to 4.
+4. Run the stress test and find the first thing that breaks.
+5. Add worker 2, then each new feature, and rerun.
+
+I can write the k6 scripts for tests 1 to 4 (including a gRPC test with `k6/net/grpc`) and a matching Grafana dashboard checklist if you want.
+
+Most real-world pain points are not about Kubernetes itself. They are about operating many moving parts for a long time with real users, real money and real attackers. Here are the common ones, grouped, with how they relate to your lab.
+
+## 1. Cost
+
+| Pain | What happens |
+|---|---|
+| **Over-provisioning** | Teams request far more CPU and memory than pods use, and pay for idle nodes. |
+| **Surprise bills** | Cross-zone traffic, NAT gateway charges, load balancers, and logs and metrics storage grow quietly. |
+| **Observability cost** | Metrics with many label values, and logs kept at full volume, can cost more than the app. |
+| **Orphaned resources** | Old disks, load balancers, snapshots and test clusters that nobody deleted. |
+
+What helps: resource requests tuned from real data, autoscaling, budget alerts, labels for cost ownership, log sampling and retention limits, and tools such as OpenCost.
+
+## 2. Reliability and failure
+
+- **Cascading failures.** One slow service (like C) causes timeouts and retries in A, which overloads B and the database. Retries without limits make outages worse.
+- **Noisy neighbors.** One pod uses too much CPU, memory or disk and slows others on the node.
+- **Single points of failure** that nobody noticed: one DNS setup, one database instance, one NAT gateway, one zone.
+- **Stateful workloads.** Databases are hard in Kubernetes: storage that follows a pod, failover, backups, and restores that were never tested.
+- **Bad deploys.** A faulty release is the most common cause of outages. Canary releases and quick rollbacks matter.
+- **Limits and quotas.** Cloud account limits, IP address exhaustion in subnets, and API rate limits hit at the worst time.
+
+What helps: timeouts, circuit breakers, PodDisruptionBudgets, multiple zones, tested restores, progressive delivery.
+
+## 3. Security
+
+- **Misconfiguration.** Open security groups, public buckets, overly broad RBAC, privileged containers and exposed dashboards are more common than clever attacks.
+- **Secrets leaking** into Git, logs, images or environment dumps.
+- **Supply chain.** Vulnerable or malicious base images and dependencies, unpinned versions, and unsigned images.
+- **Flat networks.** Without NetworkPolicy, any compromised pod can reach everything.
+- **Identity sprawl.** Long-lived credentials, shared accounts and forgotten service accounts.
+- **Patching.** Nodes, kernels, Kubernetes versions and Cilium all need regular updates, and Kubernetes releases leave support quickly.
+
+What helps: default-deny policy, least-privilege RBAC, workload identity, image scanning and signing, secrets managers, audit logs, regular patch cycles.
+
+## 4. Complexity and skills
+
+- **Too many tools.** A typical platform ends up with a CNI, mesh, Gateway, observability stack, GitOps, secrets, policy engine and more, each with its own upgrades and failure modes.
+- **Hard debugging.** One request crosses many layers (Gateway, mesh, CNI, DNS, app, database), so finding the failing layer is slow without good tracing.
+- **YAML sprawl and configuration drift** between environments.
+- **Skills gap.** Few people understand networking, Linux, Kubernetes and the application together.
+- **Version compatibility.** Kubernetes, Cilium, Gateway API CRDs, operators and kernels all have support matrices.
+
+What helps: keep the platform small, prefer managed services, infrastructure as code, GitOps, runbooks and clear ownership.
+
+## 5. Networking (relevant to your lab)
+
+- **IP address planning.** Overlapping CIDRs between pods, services, VPCs and on-premises networks are painful to fix later.
+- **DNS problems.** Slow or failing lookups are a frequent hidden cause of latency and errors.
+- **MTU and tunnel overhead** causing stalled large requests.
+- **Load balancer and ingress behaviour:** timeouts, idle connection limits, uneven gRPC balancing.
+- **Cross-zone and egress traffic** that is both slow and expensive.
+- **Debugging policy drops** when a mesh and NetworkPolicy both apply.
+
+## 6. Data and state
+
+- **Backups that were never restored** and fail when needed.
+- **Schema migrations** during rolling deploys, when old and new versions run together.
+- **Data gravity and latency.** Services far from their database are slow.
+- **Compliance.** Rules about where data is stored, how long, and who can access it.
+
+## 7. Operations and process
+
+- **Alert fatigue.** Too many noisy alerts, so real ones get ignored.
+- **Missing runbooks and unclear on-call ownership.**
+- **Upgrades.** Postponed upgrades become risky jumps across many versions.
+- **Multi-environment drift** between dev, staging and production.
+- **Vendor lock-in** to cloud-specific services and APIs.
+
+## How this maps to your lab
+
+| Real-world pain | Where you can practice it |
+|---|---|
+| Cascading failure | Kill C's pod during a k6 test and watch whether A survives |
+| Database fragility | Delete Postgres' node or pod and test a backup restore |
+| Flat network | Try to call B from a random pod, then add default-deny |
+| Observability gaps | Break something on purpose and try to find it using Hubble and traces |
+| Upgrades | Upgrade Cilium or Kubernetes by one version on the lab |
+| DNS | Scale CoreDNS to zero and see what breaks |
+| Resource contention | Run a CPU hog next to the DB and watch latency |
+| Cost and sizing | Use `kubectl top` against your requests and limits |
+
+Breaking things on purpose (chaos testing) is a valuable exercise. Tools such as Chaos Mesh and LitmusChaos (both CNCF projects) automate it, but `kubectl delete pod` and `kubectl drain` are enough to start.
+
+I can turn this into a failure-drill checklist for your lab, with the exact command for each experiment and what you should observe.
+
+Treat it as a hunt with three steps: **confirm** packets are lost, **locate** the hop where they vanish, then **identify the reason** and fix it. Drops come from only a few places, so a checklist works well.
+
+## Step 1: Confirm and measure the loss
+
+```bash
+# from inside a pod, to the target pod IP or Service
+kubectl exec -it <pod> -- ping -c 200 -i 0.2 <target-ip>     # % loss
+kubectl exec -it <pod> -- mtr -rwc 100 <target-ip>            # per-hop loss (netshoot image)
+iperf3 -c <ip> -u -b 100M                                     # UDP loss under load
+```
+TCP hides loss as retransmits, so look at those:
+```bash
+ss -ti dst <ip>                       # retrans counts per connection
+nstat -az | grep -iE "retrans|drop"   # TCP retransmits, listen drops
+```
+Also note the pattern: always, only large packets, only under load, only cross-node, or only for one pod pair. The pattern points to the cause.
+
+## Step 2: Ask Cilium and Hubble first
+
+Hubble records drops with a reason, so check it before anything else:
+
+```bash
+hubble observe --verdict DROPPED --follow
+hubble observe --verdict DROPPED --from-pod demo/go-api
+hubble observe --verdict DROPPED -o json | jq '.flow.drop_reason_desc'
+
+kubectl -n kube-system exec <cilium-pod> -- cilium-dbg monitor -t drop
+kubectl -n kube-system exec <cilium-pod> -- cilium-dbg metrics list | grep -i drop
+```
+The reason names a cause, for example "Policy denied", "Unsupported L3 protocol", "CT: Map insertion failed", "Invalid source mac" or "Stale or unroutable IP". Metrics are also available in Prometheus (`cilium_drop_count_total` by reason), so graph them to see when drops start.
+
+## Step 3: Match the reason to a fix
+
+| Drop reason or symptom | Likely cause | Fix |
+|---|---|---|
+| **Policy denied** | A NetworkPolicy blocks the flow (ingress on the target or egress on the source) | `kubectl get cnp,netpol -A`; check selectors and ports; remember DNS egress to CoreDNS must be allowed. `cilium-dbg endpoint list` shows enforcement per pod. |
+| **Policy denied only for new pods** | Identity not yet allocated, or labels changed | Check pod labels, restart the pod, view `cilium-dbg identity list` |
+| **Large packets fail, small work** | MTU mismatch with VXLAN overhead (~50 bytes) | Compare `ip link` MTU on `ens33`, `cilium_vxlan`, `lxc*`. Test with `ping -M do -s 1400 <ip>` and step up. Set Cilium's MTU explicitly (Helm `MTU` value) or raise the VM NIC MTU. Look for ICMP type 3 code 4 in captures. |
+| **CT: Map insertion failed / map full** | Connection-tracking table exhausted under load | `cilium-dbg bpf ct list global \| wc -l`; raise `bpf-ct-global-tcp-max` and related map sizes via Helm; fix connection leaks in the app |
+| **Cross-node only** | UDP 8472 blocked, VMware firewall, wrong routing, or tunnel peer missing | `tcpdump -ni ens33 udp port 8472` on both nodes; `cilium-dbg bpf tunnel list`; `cilium-dbg status` for node connectivity; `cilium connectivity test` |
+| **Drops in the NIC or driver** | Ring buffer or queue overflow, VMware NIC settings | `ip -s link show ens33` (look at `dropped`, `overrun`), `ethtool -S ens33 \| grep -i drop`, `ethtool -g ens33`; use `vmxnet3`, raise ring size |
+| **Kernel queue drops** | Softirq backlog full under load | `cat /proc/net/softnet_stat` (second column is drops), raise `net.core.netdev_max_backlog`, check CPU saturation |
+| **Socket buffer or listen queue** | The app is too slow to accept or read | `ss -ltn` (Recv-Q on listeners), `nstat -az TcpExtListenDrops`; raise backlog, `net.core.somaxconn`; fix the slow app |
+| **UDP drops (DNS)** | Receive buffer full, conntrack race | `nstat -az UdpInErrors UdpRcvbufErrors`; CoreDNS scaling, NodeLocal DNSCache, check `ndots` setting |
+| **Random loss with high CPU** | CPU starvation on the VM, noisy neighbor, host overcommit | `top`, `mpstat -P ALL 1`, check VMware CPU ready time, add vCPUs |
+| **Drops after enabling mesh or encryption** | Extra overhead, MTU shrink, proxy limits | Re-check MTU, Envoy limits and timeouts |
+| **Service VIP unreachable, pod IP works** | Service translation problem or no ready endpoints | `kubectl get endpointslices`, `cilium-dbg service list`, `cilium-dbg bpf lb list` |
+| **Asymmetric traffic or rp_filter** | Reverse-path filtering drops replies | Check `sysctl net.ipv4.conf.all.rp_filter` and Cilium docs for its required setting |
+
+## Step 4: Narrow it by capturing at each hop
+
+When the reason isn't clear, follow the packet with captures at the same hops as before and find the last place it appears:
+
+```
+ pod eth0 -> lxc (node) -> cilium_vxlan -> ens33 ==VMware== ens33 -> cilium_vxlan -> lxc -> pod
+```
+```bash
+sudo tcpdump -ni lxcXXXX  host <ip>
+sudo tcpdump -ni cilium_vxlan host <ip>
+sudo tcpdump -ni ens33 udp port 8472
+```
+- **Seen at hop N but not N+1:** the drop is between them (policy, eBPF, tunnel, NIC).
+- **Seen at the destination NIC but not in the pod:** local policy, rp_filter, or an app or socket drop.
+- **Seen only as retransmits:** loss in the middle, or an overloaded receiver.
+
+For drops inside the kernel where nothing logs a reason, use **pwru**:
+```bash
+sudo pwru 'host 10.244.1.15 and tcp port 50051'
+```
+The last kernel function it prints (often `kfree_skb_reason`) names the exact drop reason. Alternatively `perf trace -e skb:kfree_skb` or `bpftrace` on the `skb:kfree_skb` tracepoint show the drop location. Both need root and a recent kernel, which your 7.0 kernel is.
+
+## Step 5: Fix, then prove it
+
+1. Change one thing.
+2. Repeat the exact test from Step 1.
+3. Confirm in Hubble that the verdicts are `FORWARDED` and in Prometheus that `cilium_drop_count_total` is flat.
+4. Add a regression guard so it doesn't return silently.
+
+## Make drops visible before users complain
+
+- **Alert on drop counters.** In Prometheus: `rate(cilium_drop_count_total[5m]) > 0` grouped by `reason`. Policy drops after a deploy are especially useful to catch.
+- **Enable Hubble metrics** (drop, tcp, dns, http) and put them on a Grafana dashboard.
+- **Node-level counters** with node-exporter: `node_network_receive_drop_total`, `node_network_transmit_drop_total`, `node_netstat_Tcp_RetransSegs`.
+- **Synthetic checks.** A probe pod that calls each service every few seconds (blackbox-exporter) shows loss between specific pairs.
+- **Run `cilium connectivity test`** after every Cilium, kernel or policy change.
+
+## Common root causes in a lab like yours
+
+1. NetworkPolicy missing a DNS or Gateway allow rule, so traffic is dropped as "Policy denied".
+2. MTU too small after VXLAN, so large gRPC responses stall.
+3. VMware firewall or NAT mode blocking UDP 8472 or ARP for the Gateway IP.
+4. CPU or RAM starvation on a VM running the observability stack.
+5. Stale or missing Gateway or Service endpoints after pod restarts.
+
+A good habit: when something fails, run `hubble observe --verdict DROPPED` first. About half the time, the reason it prints is the answer.
+
+If you tell me the symptom (the pods involved, whether it is cross-node, and what Hubble shows), I can walk through which row of the table fits and the exact next command.
+
+That's fine. You can learn this in small steps, and your cluster is already the hard part. Here is how containers and microservices work, then a first service you can build and run today.
+
+## The ideas in plain words
+
+| Term | What it is |
+|---|---|
+| **Microservice** | A small program that does one job and talks to other programs over the network (HTTP or gRPC). Your go-api is one. |
+| **Container** | That program running in an isolated box, with its own files and network. |
+| **Image** | The packaged, read-only template a container starts from: your program plus what it needs. |
+| **Dockerfile** | A recipe file that tells Docker how to build an image. |
+| **Pod** | Kubernetes' wrapper around one or more containers. |
+| **Deployment** | A Kubernetes object that says "keep 2 copies of this image running." |
+| **Service** | A stable name and IP in front of those pods. |
+
+The flow is: **code, then Dockerfile, then image, then Deployment and Service, then running pods**.
+
+## Step 1: A tiny Go service
+
+On your VM (install Go if needed, and check `go version`):
+
+```bash
+mkdir -p ~/go-api && cd ~/go-api
+go mod init go-api
+```
+
+Create `main.go`:
+
+```go
+package main
+
+import (
+	"fmt"
+	"log"
+	"net/http"
+	"os"
+)
+
+func main() {
+	http.HandleFunc("/healthz", func(w http.ResponseWriter, r *http.Request) {
+		fmt.Fprintln(w, "ok")
+	})
+	http.HandleFunc("/hello", func(w http.ResponseWriter, r *http.Request) {
+		host, _ := os.Hostname()
+		fmt.Fprintf(w, "hello from go-api, pod=%s\n", host)
+	})
+	log.Println("listening on :8080")
+	log.Fatal(http.ListenAndServe(":8080", nil))
+}
+```
+
+Try it without any container first:
+```bash
+go run .
+# in another terminal
+curl localhost:8080/hello
+```
+
+## Step 2: Turn it into an image
+
+Create `Dockerfile` (replace `1.24` with the version from `go version`):
+
+```dockerfile
+# Stage 1: build the program
+FROM golang:1.24 AS build
+WORKDIR /src
+COPY go.mod main.go ./
+RUN CGO_ENABLED=0 go build -o /go-api .
+
+# Stage 2: tiny final image with only the binary
+FROM gcr.io/distroless/static-debian12
+COPY --from=build /go-api /go-api
+EXPOSE 8080
+USER nonroot
+ENTRYPOINT ["/go-api"]
+```
+
+Build and run it:
+```bash
+docker build -t go-api:0.1 .
+docker run --rm -p 8080:8080 go-api:0.1
+curl localhost:8080/hello          # from another terminal
+docker images go-api               # the image should be small
+```
+
+The two `FROM` lines are a multi-stage build. The big Go toolchain is used only to compile, and the final image holds just your binary, so it is small and has fewer security problems.
+
+## Step 3: Run it in your cluster
+
+Your cluster has no registry, so load the image into containerd on the node:
+```bash
+docker save go-api:0.1 | sudo ctr -n k8s.io images import -
+sudo crictl images | grep go-api
+```
+
+Create `go-api.yaml`:
+```yaml
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: go-api
+  namespace: demo
+spec:
+  replicas: 2
+  selector:
+    matchLabels: {app: go-api}
+  template:
+    metadata:
+      labels: {app: go-api}
+    spec:
+      containers:
+      - name: go-api
+        image: go-api:0.1
+        imagePullPolicy: IfNotPresent
+        ports:
+        - containerPort: 8080
+        readinessProbe:
+          httpGet: {path: /healthz, port: 8080}
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: go-api
+  namespace: demo
+spec:
+  selector: {app: go-api}
+  ports:
+  - port: 80
+    targetPort: 8080
+```
+
+Apply and test:
+```bash
+kubectl create namespace demo
+kubectl apply -f go-api.yaml
+kubectl -n demo get pods -o wide
+kubectl -n demo port-forward svc/go-api 8080:80
+curl localhost:8080/hello          # run a few times and watch the pod name change
+```
+
+If a pod shows `ImagePullBackOff`, the image is not on that node. Re-run the import on the node where the pod is scheduled.
+
+## What you just learned
+
+You now have used every piece of the stack: code, image, containerd, Kubernetes scheduling, a Service, and CoreDNS (the name `go-api.demo.svc.cluster.local` works from other pods). Every other microservice is the same pattern with different code.
+
+## A learning path from here
+
+1. **Containers:** run, stop and inspect (`docker ps`, `docker logs`, `docker exec -it`). Break the Dockerfile on purpose and read the errors.
+2. **Second service:** make a second Go service, and have go-api call it by Service name using plain HTTP. That is service-to-service communication.
+3. **Configuration:** pass settings through environment variables and a ConfigMap, and passwords through a Secret.
+4. **Database:** deploy Postgres with CloudNativePG and read and write from the Go code.
+5. **gRPC and Rust:** after HTTP feels comfortable, switch the internal calls to gRPC and write the Rust service.
+6. **Gateway, observability, mesh:** add them one at a time on top of working services.
+
+## Tips for learning
+
+- Get something simple working first, then add one piece at a time.
+- Read error messages fully. `kubectl describe pod` and `kubectl logs` explain most problems.
+- Don't worry about Rust, gRPC or the mesh yet. They add nothing to the basics you just built.
+- Commit your files to Git as you go, so you can go back when you break something.
+
+To start, run `go version` and `docker --version` on your VM and tell me what they show. If Go isn't installed yet, I'll give you the install steps and then build the second service (C) with you the same way.
+
+Kubernetes has no plain "stop" or "start". You tell it the state you want (for example, "run 0 copies"), and it makes that true. Here are the commands by area.
+
+## 1. Docker containers (your local builds)
+
+| Goal | Command |
+|---|---|
+| Start a new one | `docker run -d --name api -p 8080:8080 go-api:0.1` |
+| List running (and all) | `docker ps` / `docker ps -a` |
+| Stop (graceful, sends SIGTERM) | `docker stop api` |
+| Start a stopped one again | `docker start api` |
+| Restart | `docker restart api` |
+| Kill (immediate, SIGKILL) | `docker kill api` |
+| Remove the container | `docker rm api` (`docker rm -f api` stops and removes) |
+| Logs | `docker logs -f api` |
+| Shell inside | `docker exec -it api sh` (distroless images have no shell, so use a debug image) |
+| Remove an image | `docker rmi go-api:0.1` |
+| Clean up unused data | `docker system prune` (asks first; add `-a` for unused images) |
+
+For "rollback" in Docker, run the older image tag, which is why you tag versions (`0.1`, `0.2`) and avoid `latest`.
+
+## 2. Kubernetes workloads (Deployments)
+
+| Goal | Command |
+|---|---|
+| **Stop** (keep the config) | `kubectl -n demo scale deploy/go-api --replicas=0` |
+| **Start** again | `kubectl -n demo scale deploy/go-api --replicas=2` |
+| **Restart** all pods gradually | `kubectl -n demo rollout restart deploy/go-api` |
+| **Kill** one pod (it gets recreated) | `kubectl -n demo delete pod <pod-name>` |
+| Force-kill a stuck pod | `kubectl -n demo delete pod <pod-name> --grace-period=0 --force` |
+| **Delete** it completely | `kubectl delete -f go-api.yaml` or `kubectl -n demo delete deploy/go-api` |
+| Update to a new image | `kubectl -n demo set image deploy/go-api go-api=go-api:0.2` |
+| Apply file changes | `kubectl apply -f go-api.yaml` |
+| Watch the rollout | `kubectl -n demo rollout status deploy/go-api` |
+| Pause or resume a rollout | `kubectl -n demo rollout pause deploy/go-api` / `resume` |
+
+Two things to know:
+- **Deleting a pod is not stopping the app.** The Deployment sees a missing pod and starts a new one. To really stop it, scale to 0.
+- **Graceful stop.** Kubernetes sends SIGTERM, waits 30 s (`terminationGracePeriodSeconds`), then SIGKILL. Your Go and Rust code should catch SIGTERM and finish current requests.
+
+## 3. Roll back a bad release
+
+```bash
+kubectl -n demo rollout history deploy/go-api                  # list revisions
+kubectl -n demo rollout undo deploy/go-api                     # back to previous
+kubectl -n demo rollout undo deploy/go-api --to-revision=2     # a specific one
+kubectl -n demo rollout status deploy/go-api                   # confirm
+```
+To make history readable, add a note after each change:
+```bash
+kubectl -n demo annotate deploy/go-api kubernetes.io/change-cause="v0.2: add /hello" --overwrite
+```
+Rollback works on the Deployment's pod template (image, env, probes). It does **not** undo changes to ConfigMaps, Secrets, database schemas or data, so plan those separately. The number of kept revisions is set by `revisionHistoryLimit` (default 10).
+
+For tools installed with Helm, such as Cilium, the CloudNativePG operator or Prometheus:
+```bash
+helm -n kube-system history cilium
+helm -n kube-system rollback cilium <revision>
+```
+Check `helm list -A` first to confirm the release exists. Take a snapshot of the VM before upgrading network components, since a bad CNI can cut off your access to the cluster.
+
+## 4. Inspect before and after any change
+
+```bash
+kubectl -n demo get pods -o wide
+kubectl -n demo describe pod <pod>            # events show why it fails
+kubectl -n demo logs <pod> [-f] [--previous]  # --previous = the crashed container
+kubectl -n demo get events --sort-by=.lastTimestamp
+kubectl -n demo exec -it <pod> -- sh
+kubectl -n demo get deploy,rs,pod,svc
+```
+Common pod states: `ImagePullBackOff` (image not on the node), `CrashLoopBackOff` (the app exits; read `logs --previous`), `Pending` (no node fits, or no storage), `Terminating` stuck (finalizers or a hung node).
+
+## 5. Nodes (when you have workers)
+
+| Goal | Command |
+|---|---|
+| Stop new pods landing on a node | `kubectl cordon <node>` |
+| Move pods off for maintenance | `kubectl drain <node> --ignore-daemonsets --delete-emptydir-data` |
+| Allow scheduling again | `kubectl uncordon <node>` |
+| Remove a node | `kubectl drain <node> ...` then `kubectl delete node <node>` |
+
+A drain respects PodDisruptionBudgets. On a single-node cluster, a drain would evict everything, including your apps, so avoid it there.
+
+## 6. System services on a VM
+
+```bash
+sudo systemctl status kubelet containerd
+sudo systemctl restart containerd        # then restart kubelet
+sudo systemctl restart kubelet
+sudo journalctl -u kubelet -f            # kubelet logs
+sudo journalctl -u containerd -f
+```
+Control-plane parts (apiserver, etcd, scheduler) are static pods. Kubelet starts them from `/etc/kubernetes/manifests/`. Moving a file out of that directory stops that component, and moving it back starts it. Do that only when you know why, because stopping the apiserver means `kubectl` stops working.
+
+## 7. Shut down and start the whole lab safely
+
+- **Workers first, then control plane.** For a single node, just shut the VM down.
+- **Before shutdown:** `sudo shutdown -h now` after taking a VMware snapshot if you want a restore point.
+- **After boot:** kubelet and containerd start automatically (they are enabled services). Wait a minute, then run `kubectl get nodes` and `kubectl get pods -A`.
+- **Swap must stay off** across reboots (the `/etc/fstab` entry removed), or kubelet fails to start.
+- **If the VM's IP changes after reboot,** the cluster breaks, which is why you reserve static IPs.
+- **Databases:** give Postgres time to stop cleanly. With CloudNativePG, check its docs for hibernation (there is a `kubectl cnpg` plugin) rather than scaling the pods to zero yourself.
+
+## 8. Jobs and one-off pods
+
+```bash
+kubectl -n demo run tmp --rm -it --restart=Never --image=busybox:1.36 -- sh   # temporary shell, auto-deleted
+kubectl -n demo delete pod tmp
+kubectl -n demo create job test --image=busybox:1.36 -- echo hi
+kubectl -n demo delete job test
+```
+
+## 9. Safety rules
+
+1. Take a VMware snapshot before risky changes (CNI, Kubernetes upgrade, kernel).
+2. Put `-n demo` on every command, or set a default: `kubectl config set-context --current --namespace=demo`.
+3. Double-check before `delete`, especially with `--all` or `-A`.
+4. Tag images with versions, never `latest`, so rollback has something to go back to.
+5. After any change, run `rollout status`, then test with `curl`.
+
+## A practice exercise
+
+1. Deploy go-api with 2 replicas, as in the last step.
+2. Change `/hello` to print "v2", build `go-api:0.2`, import it, and run `set image`.
+3. Watch `rollout status` and `curl` the Service.
+4. Make `0.3` deliberately broken (exit immediately), deploy it, and see `CrashLoopBackOff`.
+5. Run `rollout undo` and confirm traffic returns to `0.2`.
+6. Scale to 0, check no pods remain, then scale back to 2.
+
+That walks you through start, stop, update, failure and recovery in about 15 minutes. I can write the broken `0.3` version and the exact step-by-step commands for it if you'd like.
+
+The tools fall into layers, and most of them connect to something you already run (Cilium, Kubernetes, containerd). Here they are by layer, with a suggested order.
+
+## 1. Network and traffic (mostly Cilium itself)
+
+| Tool | What it does here | Notes |
+|---|---|---|
+| **CiliumNetworkPolicy / NetworkPolicy** | Default-deny, and "only A may call B and C" | Start here. It is the highest-value step and costs nothing extra. |
+| **Hubble** | Shows allowed and dropped flows, DNS, and L7 data | Doubles as an audit trail. |
+| **Cilium transparent encryption** (WireGuard or IPsec) | Encrypts node-to-node traffic | Hides pod traffic on the VMware network. |
+| **Cilium mesh mTLS or Istio ambient** | Workload identity and encrypted service-to-service calls | Use one mesh only. |
+| **Gateway TLS with cert-manager** | HTTPS at the edge | Add a rate limit and WAF-style rules at the Gateway if your controller supports them. |
+
+## 2. Admission control (blocks bad configurations before they run)
+
+- **Pod Security Admission** is built into Kubernetes. Label your namespaces `baseline` or `restricted` to block privileged pods and host mounts.
+- **ValidatingAdmissionPolicy** is also built in, using CEL rules, and needs no extra install.
+- **Kyverno** is the policy engine to add if you need more, such as "images must come from my registry," "must have resource limits" or "add default labels." Its policies are Kubernetes YAML resources rather than Rego, and it can mutate and generate resources in addition to validating them. CNCF announced its graduation at KubeCon + CloudNativeCon Europe 2026. (One source I found gives an earlier graduation date, so check the CNCF page.)
+- **OPA Gatekeeper** does the same job in the Rego language. Choose it only if you already know Rego.
+
+## 3. Runtime threat detection (watches running containers)
+
+| Tool | Notes |
+|---|---|
+| **Falco** | A CNCF-graduated project that watches kernel syscalls and Kubernetes audit logs for things like privilege escalation or a shell starting in a container. The default choice for detection and alerts. |
+| **Tetragon** | The runtime security part of the Cilium ecosystem, built for Cilium clusters. It can also enforce (block) actions at the kernel level, not just alert, and it shares Hubble's data model. Natural fit for you. |
+
+Start with one. Falco has the larger rule library, while Tetragon integrates with your Cilium install. Both use eBPF and add modest CPU overhead, but on small VMs, check usage with `kubectl top` after installing.
+
+## 4. Images and supply chain
+
+| Tool | What it does |
+|---|---|
+| **Trivy** | The most common open-source scanner and the usual entry point into Kubernetes security. Scans images, Dockerfiles, manifests and the running cluster. Run it in your build, and optionally as the Trivy Operator inside the cluster. |
+| **Grype and Syft** | An alternative scanner, and an SBOM (software bill of materials) generator |
+| **Cosign (Sigstore)** | Signs your images, and Kyverno can then require a valid signature before a pod starts |
+| **distroless / scratch images** | Fewer packages, fewer vulnerabilities (the Go Dockerfile earlier does this) |
+| **A private registry** (Harbor is CNCF-graduated) | Stores images, scans them on push, and controls who can push or pull |
+| **Language tools** | `govulncheck` and `gosec` for Go; `cargo audit` and `cargo deny` for Rust, plus Dependabot or Renovate for updates |
+
+Pin versions and check checksums for security tools you install too, since they run with high privileges.
+
+## 5. Secrets and identity
+
+| Need | Tool |
+|---|---|
+| TLS certificates, auto-renewed | **cert-manager** |
+| Secrets from a vault into pods | **External Secrets Operator** with Vault or OpenBao (or a cloud secrets manager) |
+| Encrypt Secrets in etcd | The API server's `EncryptionConfiguration` |
+| Workload identity (who is this pod?) | **SPIFFE/SPIRE** (CNCF graduated), or your mesh's built-in identity |
+| Human login to the cluster | **Dex** or **Keycloak** with OIDC, instead of shared admin kubeconfigs |
+| Authorization | Kubernetes **RBAC** with least privilege (audit with `kubectl auth can-i --list`) |
+| Postgres credentials and TLS | **CloudNativePG** generates them. Add `pgaudit` for query auditing. |
+
+## 6. Posture and compliance scanning
+
+- **kube-bench** checks nodes against the CIS Kubernetes Benchmark (run it as a Job on each node).
+- **Kubescape** scans manifests and the live cluster against frameworks such as NSA and CIS, and reports misconfigurations.
+- **kube-score** or **Polaris** give quick manifest checks in CI.
+- **Lynis** hardens and audits the Ubuntu VMs themselves.
+
+Run these monthly, and after big changes, then fix the high findings.
+
+## 7. Logging and audit
+
+- **Kubernetes audit logging**: configure an audit policy on the API server to record who did what. Falco can read these events too.
+- **Central logs**: ship them to Loki (or another store) so logs survive a pod or node loss.
+- **Alerting**: send Falco and Hubble alerts to Alertmanager, or a chat channel.
+
+## 8. Host and VM level
+
+- Keep Ubuntu patched (`unattended-upgrades`), and plan kernel and containerd updates.
+- Firewall with `ufw` or `nftables`, allowing only the Kubernetes and Cilium ports between nodes.
+- SSH keys only, no password login; `fail2ban` optional.
+- AppArmor, which Ubuntu ships, and containerd's default seccomp profile (`seccompProfile: RuntimeDefault` in your pod spec).
+- Disk encryption on the VMs if the data matters.
+
+## How these fit with your architecture
+
+```
+ Dev:      govulncheck / cargo audit  ->  Trivy + Syft  ->  Cosign sign  ->  registry (Harbor)
+ Deploy:   PSA + Kyverno (reject unsigned, privileged, no-limits)
+ Network:  Gateway TLS -> CiliumNetworkPolicy default deny -> mesh mTLS -> WireGuard
+ Runtime:  Falco or Tetragon -> alerts -> Alertmanager;  Hubble for flows
+ Secrets:  cert-manager, External Secrets + Vault, etcd encryption, SPIRE identity
+ Audit:    API audit log + Loki;  kube-bench / Kubescape monthly
+```
+
+## What to do first (lowest effort, highest value)
+
+1. **NetworkPolicy default deny** plus explicit allows (A to B, A to C, B to Postgres, DNS, Gateway to A).
+2. **Pod Security Admission** `restricted` on your `demo` namespace, and add `securityContext` to pods (non-root, read-only filesystem, drop capabilities, `seccompProfile: RuntimeDefault`).
+3. **Trivy** on your images, and **kube-bench** on the nodes.
+4. **etcd encryption** and keep secrets out of Git.
+5. **Falco or Tetragon** for runtime alerts.
+6. **Kyverno** policies (require limits, trusted registry, signed images).
+7. **cert-manager** for Gateway HTTPS, then mesh mTLS and WireGuard.
+8. Vault or External Secrets later.
+
+## Cautions for a lab on small VMs
+
+- Each tool uses RAM. Falco, Prometheus, Grafana, Loki, Jaeger and a mesh together can crowd out your apps, so add them one at a time and watch `kubectl top nodes`.
+- Don't install overlapping tools for the same job (two policy engines, two meshes, two runtime detectors).
+- Test policies in audit or warn mode first. A wrong default-deny policy or admission rule can lock you out of your own deployments, and Kyverno's webhook failing can block pod creation, so set its failure policy carefully.
+- Take a VMware snapshot before security changes to the CNI or API server.
+
+I can write the default-deny CiliumNetworkPolicy set for your A, B, C and Postgres flow, plus a hardened `securityContext` block for your Deployments, if you'd like to start with step 1 and 2.
+
+Security is configured at different layers, and each layer has its own place to edit: a file on the VM, an API server flag, a Helm value, or a manifest. Knowing the layer tells you where to look and what to back up first.
+
+## Where each tool is configured
+
+| Layer | Where you configure it | Tools and settings |
+|---|---|---|
+| **0. Build** (your laptop or CI) | Dockerfile, CI scripts | `govulncheck`, `cargo audit`, Trivy image scan, Cosign signing, distroless images, non-root `USER` |
+| **1. Host VM / OS** | Files under `/etc`, `ufw`, `sshd_config` | Firewall, SSH keys only, `unattended-upgrades`, Lynis, AppArmor, disk encryption |
+| **2. Kubelet and container runtime** | `/var/lib/kubelet/config.yaml`, `/etc/containerd/config.toml` | Anonymous auth off, read-only port off, default seccomp, trusted registries |
+| **3. Kubernetes control plane** | `/etc/kubernetes/manifests/kube-apiserver.yaml` (flags) | etcd encryption, audit logging, RBAC, admission plugins |
+| **4. Admission** | Namespace labels, cluster-wide policy objects | Pod Security Admission, ValidatingAdmissionPolicy, Kyverno |
+| **5. Network (CNI)** | Cilium Helm values, `NetworkPolicy` / `CiliumNetworkPolicy` objects | Default-deny, WireGuard, Hubble, Gateway TLS |
+| **6. Workload** | Your Deployment YAML | `securityContext`, resource limits, service accounts, mounted secrets |
+| **7. Identity and secrets** | Helm installs plus CRDs | cert-manager, External Secrets, SPIRE or the mesh CA |
+| **8. Data** | CloudNativePG `Cluster` spec | TLS, credentials, `pgaudit` |
+| **9. Detection and audit** | Helm installs, API audit policy | Falco or Tetragon, Hubble, Loki, Alertmanager, kube-bench, Kubescape |
+
+Layers 1 to 3 need SSH to the VM. Layers 4 to 9 are `kubectl` or `helm`. Layer 0 is on your laptop.
+
+## Setup steps, in a safe order
+
+Take a VMware snapshot before steps 4 and 8.
+
+### Step 1: Harden your workloads (layer 6)
+
+In your Deployment's pod spec:
+```yaml
+spec:
+  securityContext:
+    runAsNonRoot: true
+    seccompProfile: {type: RuntimeDefault}
+  containers:
+  - name: go-api
+    image: go-api:0.1
+    securityContext:
+      allowPrivilegeEscalation: false
+      readOnlyRootFilesystem: true
+      capabilities: {drop: ["ALL"]}
+    resources:
+      requests: {cpu: 50m, memory: 32Mi}
+      limits: {cpu: 500m, memory: 128Mi}
+```
+One fix to the Dockerfile from earlier: `runAsNonRoot` fails if the image's user is the name `nonroot` rather than a number. Change `USER nonroot` to `USER 65532:65532` and rebuild.
+
+### Step 2: Pod Security Admission (layer 4)
+
+It is built in, so there is nothing to install. Enforce the baseline, and warn and audit for the stricter level:
+```bash
+kubectl label namespace demo \
+  pod-security.kubernetes.io/enforce=baseline \
+  pod-security.kubernetes.io/warn=restricted \
+  pod-security.kubernetes.io/audit=restricted
+kubectl apply -f go-api.yaml      # warnings tell you what to fix
+```
+When the warnings are gone, change `enforce` to `restricted`.
+
+### Step 3: Default-deny NetworkPolicy (layer 5)
+
+Standard Kubernetes `NetworkPolicy` works with Cilium:
+```yaml
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata: {name: default-deny, namespace: demo}
+spec:
+  podSelector: {}
+  policyTypes: [Ingress, Egress]
+---
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata: {name: allow-dns, namespace: demo}
+spec:
+  podSelector: {}
+  policyTypes: [Egress]
+  egress:
+  - to:
+    - namespaceSelector:
+        matchLabels: {kubernetes.io/metadata.name: kube-system}
+      podSelector:
+        matchLabels: {k8s-app: kube-dns}
+    ports:
+    - {protocol: UDP, port: 53}
+    - {protocol: TCP, port: 53}
+```
+Then allow each real flow, in both directions. For go-api (A) to rust-svc (B):
+```yaml
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata: {name: a-to-b, namespace: demo}
+spec:
+  podSelector: {matchLabels: {app: rust-svc}}
+  policyTypes: [Ingress]
+  ingress:
+  - from: [{podSelector: {matchLabels: {app: go-api}}}]
+    ports: [{port: 50051}]
+---
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata: {name: a-egress-to-b, namespace: demo}
+spec:
+  podSelector: {matchLabels: {app: go-api}}
+  policyTypes: [Egress]
+  egress:
+  - to: [{podSelector: {matchLabels: {app: rust-svc}}}]
+    ports: [{port: 50051}]
+```
+Repeat the pattern for A to C, B to Postgres (5432), and the Gateway to A. Traffic from the Cilium Gateway reaches your pods as a special Cilium identity, not a normal pod, so use a `CiliumNetworkPolicy` with the ingress entity for that rule. Check the Gateway API policy page of the Cilium docs for the exact field in your version.
+
+Build the policies while Hubble runs: `hubble observe --verdict DROPPED --namespace demo --follow` shows exactly what a missing rule blocks.
+
+### Step 4: Encrypt Secrets in etcd (layer 3)
+
+This edits the API server's static pod, and a mistake stops `kubectl` working, so snapshot first and keep a copy of the manifest.
+```bash
+sudo mkdir -p /etc/kubernetes/enc
+head -c 32 /dev/urandom | base64          # copy the output as the key
+sudo tee /etc/kubernetes/enc/enc.yaml >/dev/null <<'EOF'
+apiVersion: apiserver.config.k8s.io/v1
+kind: EncryptionConfiguration
+resources:
+- resources: ["secrets"]
+  providers:
+  - aescbc:
+      keys:
+      - name: key1
+        secret: <PASTE_BASE64_KEY>
+  - identity: {}
+EOF
+sudo chmod 600 /etc/kubernetes/enc/enc.yaml
+sudo cp /etc/kubernetes/manifests/kube-apiserver.yaml ~/kube-apiserver.yaml.bak
+```
+Edit `/etc/kubernetes/manifests/kube-apiserver.yaml`: add `--encryption-provider-config=/etc/kubernetes/enc/enc.yaml` to the command, plus a `volumeMount` and a `hostPath` volume for `/etc/kubernetes/enc`. The kubelet restarts the API server automatically. Then re-write the existing Secrets so they get encrypted:
+```bash
+kubectl get secrets -A -o json | kubectl replace -f -
+```
+Verify with `etcdctl get` on a secret's key: the stored value should start with `k8s:enc:aescbc:`. For real use, the key should come from a KMS, not a file on disk, and the file needs backup.
+
+### Step 5: Scan images and the cluster (layers 0 and 9)
+
+```bash
+trivy image go-api:0.1                     # install steps: Trivy docs
+trivy k8s --report summary cluster         # check `trivy k8s --help` for your version
+```
+Run `kube-bench` as a Job on the node, using the manifest from its GitHub repo, then `kubectl logs job/kube-bench`. It prints a CIS checklist with `[FAIL]` items and the fix for each. Also run `govulncheck ./...` in your Go project and `cargo audit` in the Rust one.
+
+### Step 6: cert-manager for HTTPS (layer 7)
+
+```bash
+helm repo add jetstack https://charts.jetstack.io && helm repo update
+helm install cert-manager jetstack/cert-manager -n cert-manager --create-namespace \
+  --set crds.enabled=true
+kubectl -n cert-manager get pods
+```
+Pin a chart version with `--version`. For the lab, create a self-signed `ClusterIssuer` and a `Certificate`, and reference the resulting Secret in your Gateway's HTTPS listener (`tls.certificateRefs`). For a real domain, use Let's Encrypt instead. Gateway API integration may need an extra cert-manager setting, so check its docs.
+
+### Step 7: Runtime detection (layer 9)
+
+Pick one. Falco:
+```bash
+helm repo add falcosecurity https://falcosecurity.github.io/charts && helm repo update
+helm install falco falcosecurity/falco -n falco --create-namespace \
+  --set driver.kind=modern_ebpf
+kubectl -n falco logs -l app.kubernetes.io/name=falco -f
+```
+Test it: start a temporary busybox pod, run `cat /etc/shadow` inside it, and look for the alert in the Falco log. Or Tetragon (fits Cilium):
+```bash
+helm repo add cilium https://helm.cilium.io && helm repo update
+helm install tetragon cilium/tetragon -n kube-system
+kubectl -n kube-system exec ds/tetragon -c tetragon -- tetra getevents -o compact
+```
+Both are Helm values you can tune later. Check each chart's README for current options.
+
+### Step 8: Node-to-node encryption (layer 5)
+
+```bash
+cilium upgrade --reuse-values --set encryption.enabled=true --set encryption.type=wireguard
+kubectl -n kube-system rollout restart ds/cilium
+kubectl -n kube-system exec ds/cilium -- cilium-dbg status | grep -i encryption
+```
+Allow UDP 51871 between the VMs. After it's on, capture on `cilium_vxlan` or `lxc*` for readable traffic, because `ens33` shows encrypted packets.
+
+### Step 9: Policy engine (layer 4)
+
+```bash
+helm repo add kyverno https://kyverno.github.io/kyverno/ && helm repo update
+helm install kyverno kyverno/kyverno -n kyverno --create-namespace
+```
+Write your first policies in **audit** mode (report only), for example "pods must have resource limits" and "images only from my registry." Read the policy reports with `kubectl get policyreport -A`, then switch to enforce. Field names for audit and enforce modes have changed across Kyverno versions, so use the examples from its docs for your installed version. A broken enforce policy can block all deployments, so keep a note of how to delete it (`kubectl delete cpol <name>`).
+
+### Step 10: Host and kubelet (layers 1 and 2)
+
+On each VM:
+```bash
+sudo ufw default deny incoming
+sudo ufw allow from 192.168.17.0/24            # lab nodes; narrow it to the specific ports later
+sudo ufw allow 22/tcp
+sudo ufw enable
+sudo apt install unattended-upgrades lynis
+sudo lynis audit system
+```
+In `/var/lib/kubelet/config.yaml`, check that `authentication.anonymous.enabled` is `false`, `readOnlyPort` is `0`, and `protectKernelDefaults` is `true`, then `sudo systemctl restart kubelet`. Enable `ufw` carefully: lock-outs from the VMware console are the usual result of a missed rule for SSH or the Kubernetes ports.
+
+## Verify each layer
+
+| Check | Command |
+|---|---|
+| PSA works | Try to apply a privileged pod in `demo`; it should be rejected |
+| Network policy works | `kubectl run test --rm -it --restart=Never --image=busybox -n demo -- wget -qO- --timeout=3 rust-svc:50051` should fail from a pod that isn't A |
+| Secrets encrypted | `etcdctl get /registry/secrets/demo/<name>` shows `k8s:enc:` |
+| Encryption on | `cilium-dbg status` shows WireGuard |
+| Runtime alert | Run a shell and read `/etc/shadow` in a test pod, then check Falco or Tetragon output |
+| Cluster scan | `kube-bench` and Trivy results, with a smaller fail count each time |
+
+## Order and cautions
+
+- Do steps 1 to 3 first. They are free and give the most protection.
+- Add one tool at a time and run `kubectl top nodes` to watch memory. Your VMs are small.
+- Test policies in audit or warn mode before enforcing.
+- Keep backups of anything you edit under `/etc/kubernetes/`.
+- After each step, run your normal request through the Gateway to make sure the app still works.
+
+Tell me which step you'd like to do first and I'll write the complete manifests for your go-api, rust-svc, notify-svc and Postgres, including the Gateway rule.
+
+The updated diagram is in `k8s-lab-architecture-v2.svg`. It keeps the earlier layout and adds the security layers: admission control, runtime detection, image scanning and signing, secrets handling, and the policy that restricts who can reach Postgres. The earlier `k8s-lab-architecture.svg` is unchanged if you want the version without security.
+
+## ASCII diagram
+
+```
+ BUILD (laptop / CI): govulncheck, cargo audit -> Trivy scan -> Cosign sign
+        |  images imported into containerd on each node (or pulled from a registry)
+        v
+                              Client (browser / curl)
+                                        |
+                                        |  HTTPS :443 (TLS)
+                                        v
+                  +-------------------------------------------+
+                  | Cilium Gateway API (Envoy)                |
+                  | LB IP 192.168.17.200 (LB-IPAM + L2)       |
+                  | TLS certs: cert-manager                   |
+                  +-------------------------------------------+
+                                        |  HTTP :8080
+ == VMware 192.168.17.0/24 | Cilium VXLAN UDP 8472 (or WireGuard 51871) | pods 10.244.0.0/16 ==
++------------------------+  +------------------------+  +------------------------+
+| CONTROL PLANE          |  | WORKER 1 (data A)      |  | WORKER 2 (data B)      |
+| 192.168.17.135 tainted |  | go-api (A)             |  | notify-svc (C, Go)     |
+| kube-apiserver :6443   |  |  REST HTTP :8080       |  |  gRPC :50052           |
+|  RBAC, audit, PSA      |  | Prometheus, Grafana    |  | rust-svc (B)           |
+| etcd :2379 encrypted   |  | Loki, Jaeger, OTel     |  |  gRPC :50051           |
+| scheduler              |  | Hubble relay + UI      |  | Postgres (CNPG)        |
+| controller-manager     |  | cert-manager           |  |  SQL :5432 over TLS    |
+| CoreDNS :53            |  | CNPG, local-path       |  |  only B may connect    |
+| Cilium operator        |  | Kyverno, Trivy op.     |  | PV (local-path disk)   |
+|                        |  | External Secrets       |  |                        |
+| Falco or Tetragon      |  | Falco or Tetragon      |  | Falco or Tetragon      |
+| Cilium agent (eBPF)    |  | Cilium agent (eBPF)    |  | Cilium agent (eBPF)    |
+| kubelet, containerd    |  | kubelet, containerd    |  | kubelet, containerd    |
++------------------------+  +------------------------+  +------------------------+
+
+ request  : client -> Gateway -> A --gRPC--> B --SQL/TLS--> Postgres
+                                   \--gRPC--> C
+ control  : kubelet / cilium-agent -> apiserver :6443 -> etcd :2379
+ dns      : pod -> CoreDNS 10.96.0.10:53
+ telemetry: /metrics scrape -> Prometheus; OTLP :4317 -> Jaeger; flows -> Hubble :4245
+
+ SECURITY LAYERS (span every node)
+  admission : Pod Security Admission, ValidatingAdmissionPolicy, Kyverno
+  network   : NetworkPolicy default deny, mesh mTLS, WireGuard (optional)
+  secrets   : cert-manager, etcd encryption, External Secrets
+  runtime   : Falco or Tetragon -> alerts
+  scanning  : Trivy, Cosign, kube-bench, Kubescape (periodic)
+```
+
+## What changed from the first version
+
+| Area | Added |
+|---|---|
+| Top of diagram | A build and supply-chain box feeding images to the nodes |
+| Control plane | Pod Security Admission and ValidatingAdmissionPolicy on the API server, plus etcd encryption of Secrets at rest |
+| Worker 1 | A security tooling chip: Kyverno, Falco or Tetragon, Trivy Operator, External Secrets |
+| Worker 2 | A `NetworkPolicy: only B may connect` rule on Postgres |
+| Every node | A runtime detection agent (Falco or Tetragon) beside the Cilium agent |
+| Network band | WireGuard (UDP 51871) as an optional replacement for plain VXLAN |
+| Bottom strip | Four cross-cutting layers: observability, keys and secrets, policy and traffic, detection and scanning |
+
+Two caveats about the diagram. It shows one runtime detector (Falco or Tetragon) on every node, but you only need to pick one. And Kyverno and the observability stack are drawn on worker 1 for the lab. On a real cluster they would run on a separate node pool.
