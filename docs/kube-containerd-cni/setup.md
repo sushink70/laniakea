@@ -3790,3 +3790,172 @@ ip addr show cni0
 ip -d link show flannel.1
 bridge link
 ```
+
+Build a layered setup, since no single CNCF tool covers everything. Roughly in this order:
+
+1. **Baseline (built into Kubernetes):** RBAC with least privilege, Pod Security Admission (`restricted` profile), and etcd encryption. Do this first.
+2. **Policy / admission:** Kyverno or OPA Gatekeeper to block bad workloads (privileged pods, `:latest` tags, unsigned images). Kyverno reached Graduated status on March 16, 2026. OPA graduated in February 2021. Start in audit mode, then switch to enforce.
+3. **Network:** Cilium for default-deny NetworkPolicies, optionally with eBPF-based observability. It is on the graduated list.
+4. **Identity and TLS:** cert-manager for certificate automation, and SPIFFE/SPIRE for workload identity and mTLS. cert-manager graduated in September 2024.
+5. **Runtime detection:** Falco for alerts on suspicious syscalls, such as a shell spawned in a container. It graduated in February 2024.
+6. **Supply chain:** Harbor as the registry (with scanning) and Notary for image signing. Trivy is a popular scanner, but it isn't a CNCF project.
+
+Basic installs (use a test cluster first):
+
+```bash
+helm repo add kyverno https://kyverno.github.io/kyverno/
+helm install kyverno kyverno/kyverno -n kyverno --create-namespace
+
+helm repo add falcosecurity https://falcosecurity.github.io/charts
+helm install falco falcosecurity/falco -n falco --create-namespace
+
+helm repo add jetstack https://charts.jetstack.io
+helm install cert-manager jetstack/cert-manager -n cert-manager \
+  --create-namespace --set crds.enabled=true
+```
+
+A sensible rollout:
+- Week 1: Pod Security Admission and Kyverno in audit mode.
+- Week 2: default-deny network policies, one namespace at a time.
+- Week 3: Falco, with alerts routed to your logging stack.
+- After that: enforce policies and add image signing.
+
+Maturity levels change, so check the CNCF landscape before committing to a tool.
+
+I can go deeper on one layer, such as writing Kyverno policies or Cilium default-deny manifests, if you tell me which you want first.
+
+Sources: [Kyverno graduation](https://lucaberton.com/blog/kyverno-cncf-graduated-kubernetes-policy-engine/), [Falco (CNCF)](https://presentations.cncf.io/projects/falco/), [CNCF overview](https://en.wikipedia.org/wiki/Cloud_Native_Computing_Foundation)
+
+I've read your setup doc and I'm checking the last section, on custom Cilium builds, before I recommend tools.
+
+For your lab (kubeadm v1.34, containerd, Cilium with kube-proxy replacement, Rust and Go gRPC services in `demo`), use Cilium itself first, then add Kyverno and Falco. I'm assuming Cilium is live now, since the doc moves from Flannel to Cilium.
+
+**Order I'd go in:**
+1. **Cilium (already installed):** default-deny in `demo`, then allow only api-service → data-service on 50051, plus DNS. Hubble shows the ALLOWED and DROPPED verdicts. Once the worker joins, Cilium's WireGuard encryption is a good next experiment, but it changes what `tcpdump` shows on the NIC.
+2. **Kyverno:** start with Pod Security Admission `restricted` labels on `demo`, then Kyverno policies (no privileged pods, require resource limits, non-root). Your images are local (`lab/...`, `imagePullPolicy: Never`), so any registry or signature rule must allow `lab/*` or it will block your own deploys. Run it in Audit mode first.
+3. **Falco:** runtime alerts using the modern eBPF driver. Kernel 7.0 is very new, so check Falco's driver compatibility notes first. A good test is exec'ing into the data-service pod and watching the alert fire.
+4. **kube-bench:** not CNCF, but it's the standard CIS check for kubeadm clusters, and it fits how you already audit with `k8s-check.sh`.
+5. **Later:** cert-manager if you add TLS to the NodePort or an ingress, and Trivy (not CNCF) to scan your images.
+
+**Skip for now:**
+- Harbor is heavy for one VM, and `ctr import` works fine.
+- SPIFFE/SPIRE is overkill at this stage.
+- OPA Gatekeeper is harder to write than Kyverno's YAML policies.
+
+**Gaps in the setup doc itself:**
+- You copy `admin.conf` as your kubeconfig, which is cluster-admin. Make a limited RBAC user for daily work.
+- The control-plane taint is removed, so app pods share a node with etcd and the API server. Re-taint once the worker is stable.
+- etcd encryption for Secrets isn't on by default in kubeadm.
+- `usermod -aG docker` makes your user effectively root on the VM.
+
+I only read the doc, not your live cluster, and I haven't tested any of this. Want me to write the default-deny CiliumNetworkPolicy for `demo`, with a Hubble check to confirm the drops?
+
+Sources: [your setup doc](https://github.com/sushink70/laniakea/blob/main/docs/kube-containerd-cni/setup.md)
+
+"Everywhere" works best as layers, added one phase at a time. Default-deny, a host firewall, and admission policies can each lock you out of your own cluster if you apply them all at once. Here is the map for your setup:
+
+**Layers**
+1. **Host (Ubuntu VM):** SSH keys only, `unattended-upgrades`, AppArmor on, and a firewall that still allows 6443, 10250 and 8472/UDP between nodes. Lynis (not CNCF) can audit this layer.
+2. **Control plane:** API audit logging, etcd encryption for Secrets, kubelet `seccompDefault: true`, and cert renewal. Use kube-bench to check it.
+3. **Identity:** limited RBAC users instead of `admin.conf`, and `automountServiceAccountToken: false` on pods that never call the API.
+4. **Admission:** Pod Security Admission `restricted` plus Kyverno.
+5. **Network:** Cilium default-deny for ingress and egress with a DNS allow rule, host firewall, WireGuard encryption, and Hubble for visibility.
+6. **Workloads:** non-root, read-only root filesystem, drop all capabilities, no privilege escalation, resource limits, and `RuntimeDefault` seccomp. Move your Rust and Go images to distroless.
+7. **Supply chain:** `cargo audit` or `cargo deny` for Rust, `govulncheck` for Go, Trivy on images, base images pinned by digest, and signing with cosign (Sigstore) or Notary. Enforce later with Kyverno `verifyImages`.
+8. **Runtime:** Falco for alerts, and Tetragon if you want eBPF enforcement.
+9. **Secrets and TLS:** cert-manager, plus SOPS or External Secrets instead of plain env vars.
+10. **Recovery:** etcd snapshots plus your VMware snapshots.
+
+**Rollout order**
+- **Phase 1 (low risk):** host hardening, API audit logging, etcd encryption, a kube-bench baseline, and workload `securityContext`.
+- **Phase 2:** PSA and Kyverno in Audit mode, then Falco.
+- **Phase 3:** Cilium default-deny on `demo` first, then cluster-wide, then WireGuard.
+- **Phase 4:** image signing, then switch Kyverno to Enforce.
+
+Snapshot the VM before each phase and watch audit results before enforcing anything.
+
+Want me to write Phase 1 as files you can run: a kubeadm config for audit and etcd encryption, and `securityContext` patches for your two services? Paste your `k8s/` manifests so the patches match them. I can't test any of it on your cluster, so run it after a snapshot.
+
+Here's the target architecture with the security layers added, in three views: where things run, how an image gets deployed, and how a request flows.
+
+**1. Cluster view**
+
+```text
+ curl :30080
+      |
+      v
++-- WORKER VM -------------------------
+| api-service (Go)
+|   non-root, RO rootfs, caps dropped
+| Cilium agent: egress policy, Hubble
+| Falco (eBPF) + containerd (seccomp)
++------------------------------------
+      ^
+      | VXLAN tunnel
+      | (WireGuard encryption optional)
+      v
++-- CONTROL-PLANE VM ------------------
+| data-service (Rust)
+| Cilium agent: ingress policy
+| Falco (eBPF) + containerd (seccomp)
+| kube-apiserver
+|   authn > RBAC > PSA > Kyverno
+|   audit log on
+| etcd (Secrets encrypted at rest)
++------------------------------------
+
++-- CLUSTER SERVICES (either node) ----
+| Kyverno       admission policies
+| cert-manager  TLS certificates
+| Hubble        flow visibility
++------------------------------------
+
+Both VMs: UFW, SSH keys only, AppArmor,
+auditd, unattended-upgrades
+```
+
+**2. Build and deploy path**
+
+```text
+BUILD
+ cargo audit / govulncheck
+   > docker build
+   > Trivy scan
+   > cosign sign
+   > ctr import (both nodes)
+
+DEPLOY (kubectl apply)
+ authn > RBAC (limited user)
+   > PSA restricted (ns label)
+   > Kyverno (audit, later enforce)
+   > etcd > scheduler > kubelet
+   > containerd (seccomp)
+   > Cilium (identity + policy)
+ every step lands in the API audit log
+```
+
+**3. Request path**
+
+```text
+curl
+ 1 host firewall: only :30080 open
+ v
+api-service
+ 2 Cilium egress: only data-service
+   :50051 + DNS
+ 3 Hubble logs the verdict
+ 4 tunnel encrypted (optional)
+ v
+data-service
+ 5 Cilium ingress: only from
+   app=api-service
+ 6 Falco watches syscalls on
+   both pods
+```
+
+- **Placement:** it matches your lab, with the Rust data-service on the control plane and the Go api-service on the worker.
+- **Not drawn:** kube-bench and Lynis, which you run on demand to audit.
+- **Untested:** this is a target design, not a tested config. Before enabling WireGuard, check that your Cilium version supports it together with VXLAN tunnel mode.
+
+Want this saved as `security-architecture.md` for your laniakea docs?
+
