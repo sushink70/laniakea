@@ -3959,3 +3959,81 @@ data-service
 
 Want this saved as `security-architecture.md` for your laniakea docs?
 
+Same steps as section 4 of your doc, with a dedicated namespace added so it stays separate from your security policies:
+
+```bash
+helm repo add kubeshark https://helm.kubeshark.com
+helm repo update
+helm install kubeshark kubeshark/kubeshark \
+  -n kubeshark --create-namespace
+
+kubectl -n kubeshark get pods        # wait until all Running
+kubectl -n kubeshark port-forward service/kubeshark-front 8899:80
+```
+
+Open `http://localhost:8899`, then run `./scripts/test.sh http://192.168.17.135:30080` and filter on the `demo` namespace or gRPC to see the api-service → data-service calls.
+
+If you browse from your host machine instead of the VM, use an SSH tunnel rather than exposing the port: `ssh -L 8899:localhost:8899 <user>@192.168.17.135`.
+
+Cleanup:
+```bash
+helm uninstall kubeshark -n kubeshark
+kubectl delete ns kubeshark
+```
+
+**How it interacts with your security layers:**
+- **Privileges:** the official install page doesn't list the privileges Kubeshark needs. My understanding is that its capture pods run with elevated privileges, so check `helm template` output to confirm. If so, a `restricted` Pod Security label or a Kyverno rule will block them. Label only the `kubeshark` namespace `pod-security.kubernetes.io/enforce=privileged` and exclude it from Kyverno.
+- **Falco:** expect alerts from the capture pods. That's normal here.
+- **Cilium default-deny:** don't apply it to the `kubeshark` namespace. The goal there is a short, observable capture session.
+- **Sensitive data:** Kubeshark records request payloads, so anything in `demo` traffic is visible. Remove it when you're done.
+
+To capture only `demo`, check the Capture Filters page in the docs, since I haven't confirmed the exact chart value names.
+
+Sources: [Kubeshark: Install with Helm](https://docs.kubeshark.com/en/install_helm)
+
+Scope the capture to `demo`, generate traffic, then narrow what you see with display filters.
+
+**1. Capture only `demo`** (values file, then upgrade):
+
+```yaml
+# kubeshark-values.yaml
+tap:
+  namespaces:
+    - demo
+```
+```bash
+helm upgrade kubeshark kubeshark/kubeshark \
+  -n kubeshark -f kubeshark-values.yaml
+```
+You can also change this in the dashboard under Settings → Capture Filters. Either way, the rules apply cluster-wide.
+
+**2. Generate traffic and look**
+
+Port-forward, open `http://localhost:8899`, and run `./scripts/test.sh http://192.168.17.135:30080`. Calls appear live in the traffic stream. Click one to see its headers, payload and response. The Service Map tab shows api-service → data-service as a graph.
+
+**3. Display filters (KFL2)**
+
+Type these in the search bar. They only change what you see, not what is captured.
+
+```text
+grpc
+grpc && grpc_status != 0
+src.service.name == "api-service" && dst.service.name == "data-service"
+dst.pod.namespace == "demo"
+http && status_code >= 500
+dns && dns_request
+!(src.pod.namespace == "kube-system")
+```
+Put the protocol flag first (`http && ...`), which the docs say is faster. `elapsed_time` is in microseconds, so 5 seconds is `5000000`.
+
+**4. Experiments tied to your security work**
+- **Failure case:** run `kubectl -n demo delete pod -l app=data-service`, then filter `grpc && grpc_status != 0` and `http && status_code >= 500` to see the 503s.
+- **Policy case:** after applying a Cilium allow-list, use Hubble for the DROPPED verdicts and Kubeshark for the payload-level view of calls that get through.
+- **Troubleshooting:** `kubectl -n kubeshark logs -l app.kubernetes.io/name=kubeshark-hub`.
+
+**What I couldn't confirm:**
+- The docs list Snapshots and a PCAP viewer, but I couldn't find the export steps.
+- I don't know how capture behaves if you enable WireGuard, so test that.
+- Your gRPC is plaintext, so you don't need TLS decryption yet. If you add mTLS later, the docs have separate TLS pages.
+
+Sources: [KFL2 reference](https://docs.kubeshark.com/en/v2/kfl2), [Capture Filters](https://docs.kubeshark.com/en/pod_targeting), [Quick Start](https://docs.kubeshark.com/en/quick_start)
